@@ -87,7 +87,7 @@ fn every_join_resolves_the_policy_url_and_binds_before_use() {
     for (file, job, before, consumers) in JOBS {
         let steps = steps(file, job);
         let endpoint = position(&steps, ENDPOINT);
-        let join = position(&steps, "cgwalters-forge/actions/tailscale@");
+        let join = position(&steps, "jmarrero-forge/actions/tailscale@");
         let bind = position(&steps, BIND);
         let mut order: Vec<_> = before.iter().map(|s| position(&steps, s)).collect();
         order.extend([endpoint, join, bind]);

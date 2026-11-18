@@ -34,8 +34,8 @@ jobs:
     outputs:
       agent-model: ${{ steps.deployment.outputs.agent-model }}
     steps:
-      - uses: cgwalters-forge/actions/admit@c9a9501729bc306f3efdc188056b51149c1c9398 # from main
-      - uses: cgwalters-forge/actions/deployment@c9a9501729bc306f3efdc188056b51149c1c9398 # from main
+      - uses: jmarrero-forge/actions/admit@b8377aa3f7b779fc2c55ed7c9128732229dc8e54 # from main
+      - uses: jmarrero-forge/actions/deployment@b8377aa3f7b779fc2c55ed7c9128732229dc8e54 # from main
         id: deployment
 
   policy:
@@ -254,7 +254,7 @@ jobs:
       # organization may already set for an OAuth client of another use.
       - name: Join the tailnet and mint the agent job's key
         id: tailnet
-        uses: cgwalters-forge/actions/tailscale@ae714cb7d4514337247482332af8b3bc7f117fe2 # from main
+        uses: jmarrero-forge/actions/tailscale@b8377aa3f7b779fc2c55ed7c9128732229dc8e54 # from main
         with:
           hostname: agentic-job-${{ github.run_id }}-${{ github.run_attempt }}
           oauth-client-id: ${{ vars.AGENTIC_JOB_TAILSCALE_OAUTH_CLIENT_ID }}
@@ -647,7 +647,7 @@ jobs:
         run: echo "at=$(date +%s)" >> "$GITHUB_OUTPUT"
       - name: Join the tailnet and mint the advisory job's key
         id: tailnet
-        uses: cgwalters-forge/actions/tailscale@ae714cb7d4514337247482332af8b3bc7f117fe2 # from main
+        uses: jmarrero-forge/actions/tailscale@b8377aa3f7b779fc2c55ed7c9128732229dc8e54 # from main
         with:
           hostname: prose-register-${{ github.run_id }}-${{ github.run_attempt }}
           oauth-client-id: ${{ vars.AGENTIC_JOB_TAILSCALE_OAUTH_CLIENT_ID }}

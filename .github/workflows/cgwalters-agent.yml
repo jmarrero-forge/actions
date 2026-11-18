@@ -307,7 +307,7 @@ jobs:
       # caller's reviewed wrapper pin. Renovate moves it (renovate.json).
       - name: Join the tailnet
         id: tailnet
-        uses: cgwalters-forge/actions/tailscale@ae714cb7d4514337247482332af8b3bc7f117fe2 # from main
+        uses: jmarrero-forge/actions/tailscale@b8377aa3f7b779fc2c55ed7c9128732229dc8e54 # from main
         with:
           authkey: ${{ secrets.TAILNET_KEY }}
           hostname: agentic-job-${{ github.run_id }}-${{ github.run_attempt }}-agent
