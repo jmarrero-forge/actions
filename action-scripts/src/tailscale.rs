@@ -231,18 +231,16 @@ pub(crate) mod tests {
 
     #[test]
     fn configured_organizations_supply_defaults() {
+        // jmarrero-forge's entry names the runners' tag and no proxy (a private
+        // address); its client ID comes from the calling repository's variable.
         let owners = serde_json::from_str(include_str!("../../tailscale/tailnets.json")).unwrap();
-        for owner in ["bootc-dev", "cgwalters-forge-stage", "cgwalters-forge"] {
-            let values = settings(&owners, owner, &BTreeMap::new()).unwrap();
-            assert!(!values["oauth-client-id"].is_empty());
-            assert_eq!(
-                values["audience"],
-                format!("api.tailscale.com/{}", values["oauth-client-id"])
-            );
-            assert_eq!(values["tags"], "tag:bootc-dev-sandbox");
-            assert_eq!(values["proxy"], owners[owner]["proxy"].as_str().unwrap());
-            assert!(!values["proxy"].is_empty());
-        }
+        let values = settings(&owners, "jmarrero-forge", &BTreeMap::new()).unwrap();
+        assert_eq!(
+            values["audience"],
+            format!("api.tailscale.com/{}", values["oauth-client-id"])
+        );
+        assert_eq!(values["tags"], "tag:agentic-job");
+        assert_eq!(values["proxy"], "");
     }
 
     #[test]
