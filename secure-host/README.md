@@ -117,19 +117,21 @@ and [PR #171](https://github.com/cgwalters-forge/actions/pull/171).
 secure-host.yml still uses a ZIP-digest handoff, not the file-digest
 consumer above, and does not prove this new example.
 
-`just test-lint` runs the read-probe startup regressions in Rust on Linux,
-against the actual Node helper. It checks readiness before PID publication,
+`just test-lint` runs the Rust read-probe startup regressions on Linux.
+It checks readiness before PID publication,
 the detached process's environment and session, and fail-closed startup without
-a stuck timeout launcher. These local tests need Node but no root; they do not prove the host's
+a stuck timeout launcher. These local tests need no root; they do not prove the host's
 post-hardening `/proc` denial, which remains a hosted workflow check.
 
-The same Rust suite owns egress-probe scenarios, calling the shipped Node
-helper with queued responses rather than a real network. It checks positive
+The same suite exercises the Rust egress probe with queued responses rather
+than a real network. It checks positive
 reads, proxy-specific write refusals, rule-allowed writes (including origin
 errors), replacement rather than merged defaults, request options and response
-cleanup. `just test-secure-host` runs both probe suites alone. Node is still
-required until production helper delivery is ported; these tests do not prove
-live proxy interception or policy enforcement.
+cleanup. `just test-secure-host` runs both probe suites alone; they use Python
+for child startup fixtures and OpenSSL over a Unix socket for the TLS check.
+In CI the probe
+connects without an explicit proxy and trusts only the bundle exported for
+Node. The subsequent artifact upload exercises an actual JavaScript client.
 
 ## Caveats of running everything as the runner's user
 

@@ -35,6 +35,33 @@ wrapper's variables still default apart). It refuses runs
 from a private repository, so agentic-job's opt-in for private
 repositories stays off. That opt-in admits only the calling repository.
 
+Each register job and the agent job pass the URL the policy job recorded
+to their tailnet join. An IPv4 address must be the one the join passed
+through, and the configuration is the policy's, unchanged; an `http`
+`.ts.net` name gets the tailnet address the join found (`resolve-proxy`),
+in a job-local copy of the configuration (agentic-job's `config
+--inference-address`), never a lookup in the runner's DNS. The agent
+job's join must resolve the address its register job registered at, or
+it fails before `run`. A caller configuration with its own
+`egress.direct` must list a named broker's resolved address. Any other
+`http` or `https` URL with a plain host, such as an `https` name whose
+certificate must match its host, is passed through as before: the join
+does not resolve it and the configuration is the policy's, unchanged. A
+URL with userinfo, a `\` or a `%` in its authority is refused before the
+join.
+
+Binding an HTTP `.ts.net` name requires `inference.register = "github-oidc"`.
+The pinned `agentic-job` rewrites only `inference.url`, and refuses to when
+`inference.openai-url` or `inference.anthropic-url` is set. A route that
+names the broker by an `http` tailnet IPv4 address needs no rewriting: the
+join must resolve the name to every route's address, and the job-local
+copy then sets only `inference.url` to it (`config --string`), within
+the tailnet's 100.64.0.0/10. Any other route override is refused before
+joining or minting a tailnet key. Remove the overrides to use the
+broker's default routes, or configure the broker's IPv4 address in
+`inference.url` too. If a provider route uses a different port from
+`inference.url`, list both broker endpoints in `egress.direct`.
+
 A repository gets agent runs with the workflow below, a bounds file at
 `.github/agentic-job/dispatch.toml` (and `fix.toml` for the `fix` kind), a
 runner configuration at `.github/agentic-job/hosted.toml`, and an
@@ -49,6 +76,11 @@ be public and within the caller's `repos` bounds, and check enforces those
 bounds so an agent cannot redirect privileged comments to an unapproved
 repository. It is not supported for `review` or `fix`.
 
+An `implement` caller can pass `base: dispatch/implement/agent-run-1` to
+start from a lower PR's branch in the target repository. The caller's `bases`
+bounds must admit that branch; the wrapper does not broaden them. Leave
+`base` empty to use `main`. Other kinds refuse a nonempty `base` input.
+
 Before adopting v0.6.5, callers must migrate every bounds file (`allow`,
 `fix-allow` and both review bounds): move `[outputs]`, `[trigger]`,
 `[memory]` and `[secondary_pull_request]`, when present, under `[github]`
@@ -56,8 +88,7 @@ Before adopting v0.6.5, callers must migrate every bounds file (`allow`,
 selectors at the top level; exactly one forge section is required.
 Policy calls also require `actions: read` in the caller's permissions.
 
-Both wrappers pin agentic-job release v0.6.13 by commit (`4439980`), with
-the version beside the pin so the release train can find it. It carries the
+Both wrappers adopted agentic-job v0.6.13 at commit `4439980`. It carries the
 outside-host control probe retry (agentic-job#3227) and the `own_author`
 push bound (agentic-job#3164), which tracker's fix runs need for pull
 requests the bot authored.
@@ -85,20 +116,36 @@ can wait past its key's hour; both fail at a check before the join that
 says so. Use **Re-run all jobs**, not **Re-run failed jobs** (see
 [retry recovery](#retry-recovery)).
 The agent job then runs upstream's agent.yml sequence: prepare,
-agentic-job's runner-user admission, the join, the reachability check,
+agentic-job's runner-user admission, the join and the binding of its
+resolved address to the configuration, the reachability check,
 `agentic-job config --host` (with no `setup.script`), the pinned
 `secure-host` forwarder, the setup script as the runner's user, and `run`
 with `--runner-home`. The pinned image installs its own, older
 `agentic-job` in `/usr/local/bin`, so the host configuration puts a copy
 of the policy binary first on the agent's `PATH`: the agent's
-`agentic-job handback` commands must match the binary `run` starts. The
-`wrapper-runner` CI job in
+`agentic-job handback` commands must match the binary `run` starts.
+
+Trusted caller-owned `[setup] script` runs after hardening with `HOME` and
+the working directory set to `${{ runner.temp }}/agent-home`, the same home
+passed to `run`. Install optional executables in `$HOME/.local/bin`. The
+agent's fixed `PATH` searches the private policy-helper directory first,
+then `/usr/local/bin`, `/usr/bin`, `/bin`, and finally that `.local/bin`.
+When using setup, leave `host.env.HOME` unset so both steps use that home.
+Without a tool installed there, no setup tool is enabled. Do not install
+into the private helper directory or rely on exporting `PATH` from setup:
+the wrapper does not inherit the caller's or target's path entries, and
+preparation and privileged steps keep their existing `PATH`s. The target
+does not select the setup script.
+
+The `wrapper-runner` CI job in
 [secure-host.yml](.github/workflows/secure-host.yml) runs that sequence on
 a fresh runner, with no inference or tailnet, and checks that the host
-passes run's own probe, the runner has lost sudo and the agent's `PATH`
-finds the policy binary. It is also a deterministic scripted dispatch: the
-policy call selects the pinned helper's scripted agent (`fake`, comment
-profile), `run` starts it with an empty GitHub token and no run token, the
+passes run's own probe, the runner has lost sudo and only the agent's
+`PATH` finds the setup tool. It is also a deterministic scripted dispatch:
+the policy call selects the pinned helper's scripted agent (`fake`), which
+only hands back a comment if it finds the setup tool and the policy helper
+and system binaries beat same-named setup tools. `run` starts it with an
+empty GitHub token and no run token, the
 pinned `check.yml` checks its handback, and `wrapper-scripted-dispatch`
 passes only for an agent exit of 0 and one checked comment with no patch.
 Nothing is applied, and the job holds no secret. This is the
@@ -107,11 +154,10 @@ callers. It covers the shared agent job's steps and check's input, not the
 tailnet join, registration or apply, which only real runs exercise.
 
 The dispatch wrapper refuses these inputs before anything is provisioned:
-`session` (and `idle-minutes`), `inference-register:
-api-key`, `inference-provider` and an `INFERENCE_API_KEY`. The inputs stay
-declared so a caller passing them gets that message. The scripted agent
-`fake` stays unsupported. Upstream's own admission refuses a configuration
-with `[mcp]`, `api-key` or a session listener. ACP's `[child-agent]`
+`inference-register: api-key`, `inference-provider` and an
+`INFERENCE_API_KEY`. The inputs stay declared so a caller passing them gets
+that message. The scripted agent `fake` stays unsupported. Upstream's own admission refuses a configuration
+with `[mcp]` or `api-key`. ACP's `[child-agent]`
 (`acp-experiment`) is also unsupported under the pinned runner-only
 implementation. To avoid joining the tailnet, minting a key and registering
 inference for a run that `run` will refuse, both register jobs first parse
@@ -122,11 +168,9 @@ malformed or over-1-MiB configuration fails closed, as does any top-level
 no opt-in, automatic child removal or fallback experiment: remove the child
 configuration explicitly or wait for supported ACP.
 
-The early ACP refusal slice of #219 landed in #227. Session work is separate
-in #225; this pin still refuses session listeners, and this change enables
-neither sessions nor a second user. #220 added an actionable pre-join
-refusal for spent/expired keys with the re-run-all-jobs mitigation, not fresh
-keys per attempt. Queue expiry is still unfixed: a review queued for over
+The early ACP refusal slice of #219 landed in #227. #220 added an actionable
+pre-join refusal for spent/expired keys with the re-run-all-jobs mitigation,
+not fresh keys per attempt. Queue expiry is still unfixed: a review queued for over
 an hour can hold an expired key, now refused before the join. KVM access
 and self-pin policy remain separate #219 checklist items too.
 
@@ -156,11 +200,26 @@ verification and self-pin lint policy remain outstanding.
 
 ### Session limitations
 
-Session listener support requires a compatible agentic-job pin first: the
-current pin rejects `session.listen` in both runner admission and `run`.
-Keep the wrapper's early refusal until that dependency is updated, so a
-listener request cannot register an inference run or mint a tailnet key
-only to fail in the agent job.
+A listening run (agentic-job's `specs/session.md`) is off by default. The
+dispatch wrapper forwards `session: true` and `idle-minutes` (1 to 60,
+empty for agentic-job's 10) to policy, except for `review` and
+`research-artifact-only`, for which the target job refuses them. A caller's
+configuration can set `[session] listen = true` instead, and must in either
+case name `operators`, `origins` and optionally `capability` in its
+`[session]` table; the default hosted.toml names none. The tailnet needs
+HTTPS certificates enabled, and a `capability` grant's source must not
+include the tag the runners join with, or another job could attach. The
+agent job then keeps its tailnet state in a root-only directory, where
+Tailscale keeps the listener's certificate. Setup prints the `wss://`
+endpoint in the agent job's log; the wrapper does not post it to the issue.
+
+Whoever attaches is the runner's user and can take what the agent job
+holds: its read-only job token, which the pinned action also uses after the
+agent exits, as agentic-job's job contract expects. The agent job has no
+write scope, and every write waits for the checked apply. The shared agent
+job refuses `[session] listen = true` before joining the tailnet unless its
+caller passes `listen`, which the dispatch wrapper does except for review
+and `research-artifact-only` and the review wrapper never does.
 
 `kind: session` is not that listener. It is a repository-triage run
 (tracker#1505): one pass over the target repository, started from an
@@ -170,20 +229,43 @@ The wrapper sends it through the triage path unchanged: policy's
 `add_comment`, `noop`, `missing_tool` and `missing_data` against the
 caller's `allow` file, at most 3 outputs; the checked apply; and the
 caller's `budget` and `max-requests` (defaults 500 AIC and 400 requests,
-requests at most 1000), the 75-minute timeout and the broker's aggregate
+requests at most 1000), the dispatch agent timeout and the broker's aggregate
 limits. A session needs no other
-caller setting than adding `session` to its `kind` choices, and the
-`session` boolean stays refused with it.
+caller setting than adding `session` to its `kind` choices; the `session`
+boolean, above, also makes it listen.
 
-A triage hands back only those four outputs unless its caller sets
-`triage-outputs-from-allow: true` (off by default, and refused for any
-other kind). Then the wrapper asks policy for `all`, so the output types
-are the ones the `allow` file's `[github.outputs]` grants, never a new
-pull request or a push for this `analysis` kind, and still at most 3.
-A caller sets it only together with an `allow` file of its own for the
-route, such as PR recovery's, which must close an obsolete bot pull
-request or file a replacement issue; that file lists `noop`,
-`missing_tool` and `missing_data` too if the run may use them.
+Dispatch leaves the agent timeout to agentic-job#5174: half the agent job's
+limit (currently 180 minutes out of 360). The job's own limit is unchanged.
+
+Ordinary triage requires an issue and hands back only those four outputs.
+`triage-outputs-from-allow: true` (off by default, and triage only) lets
+issue triage use the output types the `allow` file grants, still with
+`analysis` kind and at most three outputs.
+
+The opt-in also admits advisory triage of an open PR targeting `main` in
+`repo`. Leave `item-repo` empty or set it to `repo`, and pass the PR head
+that triggered recovery as `head`, not just in the task text. Admission
+refuses a missing or stale PR head, and a head-bearing request cannot fall
+back to issue triage. Use an `allow` file that grants the four ordinary
+triage outputs. PR triage does not apply handbacks with a budget or timeout
+exit or close a PR or file a replacement issue. Before apply, a read-only
+job verifies that each checked recommendation starts with
+`Advisory recommendation for PR head <SHA>.` using the admitted SHA, and
+contains no agent-board disposition fence. Retries use the same checked
+artifact. The banner identifies the revision requested; it does not attest
+to the agent's evidence or the current PR state. The agent is asked to read
+commits and checks by SHA and report missing data if it cannot. GitHub's
+close operation cannot require an unchanged head and base, even when apply
+is retried; a human must verify the evidence and the current PR before
+acting on a recommendation.
+
+Before enabling this route, the recovery producer must send the reservation's
+SHA as a dedicated dispatch `head` input, and the dispatch workflow must
+forward it as the wrapper's `head`. The current producer only puts the SHA
+in task prose; do not parse that text or substitute a fresh lookup. The
+producer must request human-readable recommendations instead of machine
+dispositions, and the caller must route them to a human. Updating the
+wrapper pin and forwarding an empty input does not enable recovery.
 
 The release train may replace only the local `secure-host` forwarder in the
 agent job and the wrapper smoke job with
@@ -234,7 +316,8 @@ The concrete threat is posting attacker-controlled supervisor requests as the
 bot before the trusted executor admits them. The caller-owned boolean
 `research-artifact-only` defaults to **false** and is accepted only with
 `kind: research`. It rejects implement, triage, fix, review and repository
-sessions; the `session` listener and `idle-minutes` remain refused too.
+sessions, and a listener, whether from the `session` input or the caller
+configuration's `[session] listen`.
 The existing pinned policy/run/check path still enforces the caller's bounds,
 analysis-only tree and three-output ceiling. No supervisor decoder, admission,
 cap or ledger logic moves here.
@@ -288,9 +371,9 @@ enables no caller, settings, credentials, admission or live dispatch.
 ### Secondary pull requests
 
 The wrappers need no secondary-specific input. Policy, check and apply all
-pin agentic-job v0.6.15 (`489c69d`); its
-[workflow contract](https://github.com/cgwalters-forge/agentic-job/blob/740ff7ff4dcef59dcb0619eb14d0e357c3193f62/docs/workflow.md)
-and [safe-output contract](https://github.com/cgwalters-forge/agentic-job/blob/740ff7ff4dcef59dcb0619eb14d0e357c3193f62/docs/safe-outputs.md)
+pin agentic-job v0.6.24; its
+[workflow contract](https://github.com/cgwalters-forge/agentic-job/blob/597ef5d517f7141584dad949e29ca3b35b82b212/docs/workflow.md)
+and [safe-output contract](https://github.com/cgwalters-forge/agentic-job/blob/597ef5d517f7141584dad949e29ca3b35b82b212/docs/safe-outputs.md)
 govern this feature, not the older v0.6.11 release plan.
 
 The concrete threat is an agent redirecting a privileged write to another
@@ -303,14 +386,23 @@ Secondary file exemptions must be explicit in that table's
 contract for the patch/base metadata and run-specific branch requirements.
 
 Dispatch forwards the caller's `allow` (or `fix-allow` for fixes) to policy,
-with a total `max-outputs` of **3**, including any secondary request. Both
-review paths allow only **1** output. The caller's `max_outputs` must admit
+with a total `max-outputs` of **3**, including any secondary request. A
+dispatched review allows only **1** output; the event review wrapper allows
+**11** (below). The caller's `max_outputs` must admit
 the requested total; per-type limits still apply. A secondary request adds
 one to the primary `create_pull_request.max` collector allowance, not to the
 wrapper's total ceiling: two PRs leave room for only one other request.
 Do not raise a caller's total above 3 expecting this wrapper to request more.
 Tracker's activation child owns its bounds changes and the live
 primary-plus-secondary publication test; this audit enables no caller.
+
+A fix requests `add_comment` only with `fix-comment: true` (off by default,
+and fix only). Policy refuses the whole run, push included, if `fix-allow`
+lacks it or admits the pull request only through `own_author`, so set it only
+for pull requests in repositories `fix-allow` lists. The comment body must
+start with `Fix run report:` on its own line, followed by a blank line. The
+wrapper checks this before publication so a fix comment cannot start with a
+slash command. A comment does not require a patch.
 
 Both wrappers explicitly forward `SAFE_OUTPUTS_PAT` to apply, never to the
 agent or check. Secondary publication requires that PAT, with access to fork
@@ -380,39 +472,59 @@ way the wrappers run only for an owner that
 
 Call it from the same `pull_request_target` and `issue_comment` events and
 job condition as [this repository's caller](.github/workflows/review.yml),
-replacing the job's `uses` with:
+replacing the job's `uses` with a reviewed full wrapper commit SHA:
 
 ```yaml
-uses: cgwalters-forge/actions/.github/workflows/cgwalters-review.yml@main
+uses: cgwalters-forge/actions/.github/workflows/cgwalters-review.yml@<full-wrapper-commit-sha>
 ```
 
 Keep that caller's six permission grants. Optional `SAFE_OUTPUTS_PAT` is
 forwarded explicitly, only to apply; it never reaches the agent or the real
-review submission. Keep `workflow/review.toml`, `workflow/review-command.toml`
-and `workflow/review.md` on the caller's base branch. Automatic reviews admit
-non-draft owner/member/collaborator PRs, preserving upstream's association
-rule for all authors. Otherwise-unassociated bots wait unless `REVIEW_BOT_IDS`
-lists their numeric IDs **and** the bounds admit their logins (including
-Dependabot). Use a JSON array of numbers; Actions also coerces string IDs.
+review submission. Keep `workflow/review.toml` and
+`workflow/review-command.toml` and a nonblank `workflow/review.md` on the
+caller's trusted base. Policy fetches
+[tracker's pinned `workflow/review.md`](https://github.com/cgwalters-forge/tracker/blob/b56f9b0bf873ef671411aed3a0ae94a9178b1a2d/workflow/review.md)
+and appends the caller's; the pin is in the reviewed wrapper code. An
+unmigrated caller's full task still renders after the shared one. To migrate,
+trim the caller's `workflow/review.md` to its merge policy and
+repository-specific checks, as in
+[this repository's task](workflow/review.md).
+
+Automatic reviews admit non-draft owner/member/collaborator PRs, preserving
+upstream's association rule for all authors. Otherwise-unassociated bots wait
+unless `REVIEW_BOT_IDS` lists their numeric IDs **and** the bounds admit their
+logins (including Dependabot). Use a JSON array of numbers; Actions also
+coerces string IDs.
 `/review` still requires write access through event policy.
 Only admitted agent jobs enter per-PR concurrency; new automatic events
 cancel the old agent, comments do not. The head is data inside the sandbox,
 never executed by a privileged step. Each review is bounded to 150 requests,
 500 AIC and 75 agent minutes.
 
-The agent keeps the read-only job token; it has no organization Projects
-credential. To avoid false missing-board blockers, `workflow/review.md`
-requires visibility of the exact Project and a complete membership query
-before reporting an item absent. Hidden, denied or ambiguous membership is
-reported as "membership could not be verified", not as missing. Callers that
-keep their own copy of the review task must copy this guidance too; changing
-the reusable workflow alone does not update a caller's task.
-
 `AGENT_REAL_REVIEWS=true` opts into checked APPROVE/REQUEST_CHANGES
 submission with the job token, at the admitted head. Leaving it unset keeps this off. Enable
 GitHub Actions' permission to create/approve PRs for this feature. A stale
 head, cancellation or failed check cannot produce a new approval. The
 compatibility `review` status is not a merge gate or human approval.
+
+Beside its verdict the agent may return up to ten inline findings
+(`create_pull_request_review_comment`), which check holds to the pull request:
+a submitted review carries them as its line comments, otherwise apply folds
+them into the verdict comment. The policy call requests them with
+`max-outputs: 11`, so the caller's `workflow/review.toml` and
+`workflow/review-command.toml` must list
+`create_pull_request_review_comment = { max = 10 }` and `max_outputs = 11` or
+more, as [this repository's](workflow/review.toml) do; with older bounds the
+policy job refuses every review. `REVIEW_HISTORY=true` gives the agent the
+pull request's earlier reviews as untrusted data
+([upstream](https://github.com/cgwalters-forge/agentic-job/blob/597ef5d517f7141584dad949e29ca3b35b82b212/docs/review.md#review-history)).
+The shared task describes both inline findings and review history.
+
+Keep approval requirements separate from workflow completion. Do not enroll
+this review as an organization-required workflow: a run can succeed when
+admission skips a head, policy refuses it, or the verdict asks for changes.
+Keep one automatic review caller per repository so that a second launcher
+does not cancel an in-progress review of the same pull request.
 
 For a new repository in this organization, put the review caller and the
 three `workflow/review*` files in its **initial commit**, and set the
@@ -457,7 +569,7 @@ its review kind uses separate literal commit-pinned steps.
 ### Advisory prose (default off)
 
 The independent `prose-*` chain in the review wrapper uses agentic-job
-**v0.6.15**, commit `740ff7ff4dcef59dcb0619eb14d0e357c3193f62`, for policy,
+**v0.6.23**, commit `597ef5d517f7141584dad949e29ca3b35b82b212`, for policy,
 prepare/run, check and apply. Its policy binary, source actions and publishing
 workflows must stay at that one commit. The main verdict composition retains
 its independently matched pins and runner-user setup described above; the
@@ -565,8 +677,8 @@ checklist, stale preparation heads, noop, structured output bounds, immutable
 pins and isolation of the main dependency graph. They do not prove model
 quality, live availability/pricing, broker admission, ephemeral-runner isolation
 or live GitHub publication. Run `node --test workflow/prose.test.mjs` and
-`just test-lint`. Set `AGENTIC_JOB_PROSE_BINARY` to the SHA-256-verified v0.6.15
-release binary when running the Node suite to include the real policy/collect/
+`just test-lint`. Set `AGENTIC_JOB_PROSE_BINARY` to the SHA-256-verified v0.6.23
+release binary when running that test file to include the real policy/collect/
 check API fixture. The matching source's `cargo test --locked -p safe-outputs
 advisory` covers publisher stale-head rechecks and bounded publication with fake
 forge responses. No live inference or write smoke test is part of local
@@ -601,8 +713,9 @@ approval. Review dispatch therefore has a closed contract:
   **no AGENT/AGENT_MODEL/AGENT_CONFIG fallback**, nor dispatched agent,
   model, runner, config, endpoint, budget or task override for reviews.
 - The trusted dispatched default-branch SHA owns `workflow/review.toml`,
-  `workflow/review-command.toml`, `workflow/review.md`, merge guidance and
-  the selected config. Review always uses those fixed bounds/task paths.
+  `workflow/review-command.toml`, `workflow/review.md` and the selected
+  config. Policy appends that task to the same pinned shared task as event
+  reviews.
   Admission accepts the shipped TOML subset: one-line JSON string arrays
   for `hosts`, `repos`, `bases` and trigger lists; a boolean `forks`;
   no duplicate admission keys or unknown trigger keys. Other policy/output
@@ -617,13 +730,13 @@ approval. Review dispatch therefore has a closed contract:
   the pass still owns command consumption, deduplication and pacing. The
   admitted automatic or command bounds file also governs policy/check;
   automatic bounds cannot override command-specific fork/output limits.
-- PRs must be open, not draft, based on the base repository's default
-  branch and still at `head`. Policy receives that expected head and checks
-  it again. The hosted sandbox gets no GitHub token or provider key; the
-  pinned runner fetches the exact head as data inside that sandbox, never
-  as a privileged checkout. Reviews are capped at 150 inference requests,
-  500 AIC and 75 minutes through policy; the agent job retains its existing
-  outer timeout. Broker aggregate limits still apply.
+- PRs must be open, not draft (but see draft classifier reviews below),
+  based on the base repository's default branch and still at `head`.
+  Policy receives that expected head and checks it again. The hosted
+  sandbox gets no GitHub token or provider key; the pinned runner fetches
+  the exact head as data inside that sandbox, never as a privileged
+  checkout. Reviews are capped at 150 inference requests, 500 AIC and half
+  the agent job's limit through policy. Broker aggregate limits still apply.
 
 Publication remains off unless `AGENT_REAL_REVIEWS=true`. Only a successful
 agent and successful check with APPROVE or CHANGES reach `review submit`;
@@ -648,45 +761,34 @@ stale-head, cancellation, failed-check/noop and authorized/unauthorized
 command cases. Actions must be allowed to create/approve PRs. No ruleset,
 legacy removal or rollout is part of this change.
 
-### Draft classifier reviews: blocked on reusable helper wiring
+### Draft classifier reviews
 
-The review-only draft extension requested in actions#200 is **not available**.
-Ordinary dispatched and event reviews still reject drafts; no opt-in or
-`agent-board-review-result-v1` writer job is exposed. The concrete threat is
-laundering arbitrary agent prose (or an ordinary implementation run) into a
-verified quick classification by attaching a trusted writer job name. An
-ordinary checked APPROVE is not a checked draft-classifier result.
+A review run can also classify a draft for agent-board's pass, following
+agentic-job's
+[draft classifier reviews](https://github.com/cgwalters-forge/agentic-job/blob/597ef5d517f7141584dad949e29ca3b35b82b212/docs/review.md#draft-classifier-reviews).
+The threat is laundering agent prose, an ordinary review or an implementation
+run into a checked quick classification by attaching the trusted writer job
+name, so this is off unless the caller passes `review-draft-classifier: true`.
+Write it as a literal in a base-owned caller workflow used only for
+classification, never from a dispatch input: with it the target job admits
+only a draft (ordinary reviews still refuse drafts), at the exact head, by the
+same admission as any dispatched review. It is refused for every other kind.
 
-The binary prerequisite landed in agentic-job#3067 and v0.6.12
-(`eecc8c434e67a7607264ab3f7d90c88b6d02042a`). The wrappers' current
-`740ff7ff4dcef59dcb0619eb14d0e357c3193f62` pin carries it, and the
-runner-only migration above is complete; neither an older pin nor the
-removed sandbox user is the remaining blocker. The pinned binary's
-[draft-classifier contract](https://github.com/cgwalters-forge/agentic-job/blob/740ff7ff4dcef59dcb0619eb14d0e357c3193f62/docs/review.md#draft-classifier-reviews)
-requires `REVIEW_DRAFT_CLASSIFIER=true` in policy dispatch, check's verdict
-step and submit, with `add_comment,noop` and `max-outputs: 1`.
+The wrapper forwards the setting to the pinned `policy.yml`, which admits the
+draft, keeps its pull request snapshot in the policy artifact and outputs
+`review-draft-classifier`; a classifier takes the caller's
+`workflow/review.md` without the shared task, as policy requires. Check gets
+policy's outputs unchanged and holds the one add_comment or noop to that
+snapshot. No job runs head code with a credential, and the mode grants no
+fix, ready, promotion or merge authority.
 
-The reusable workflows at that pin do not yet carry that setting or the
-snapshot between stages. Specifically,
-[`policy.yml`](https://github.com/cgwalters-forge/agentic-job/blob/740ff7ff4dcef59dcb0619eb14d0e357c3193f62/.github/workflows/policy.yml)
-has no classifier input/environment on `Resolve a dispatched review` and
-does not upload its `$RUNNER_TEMP/dispatch-review.json` with the policy
-artifact.
-[`check.yml`](https://github.com/cgwalters-forge/agentic-job/blob/740ff7ff4dcef59dcb0619eb14d0e357c3193f62/.github/workflows/check.yml)
-has no classifier setting and invokes `review verdict` without
-`--pull-request`. A wrapper environment cannot be passed through a reusable
-workflow call. Setting a repository variable alone therefore enables nothing.
-
-The precise prerequisite is upstream reusable-workflow plumbing for a trusted,
-off-by-default classifier setting, a policy-owned snapshot uploaded by ID,
-and check invoking the binary with that snapshot and setting. Then pin all
-helper calls and the agent sequence together to a compatible commit, before
-adding wrapper admission or the reserved writer name. Do not duplicate the
-policy/check workflows here or substitute a snapshot from the agent. Keep
-ordinary draft rejection, credential-free head fetching, no partial apply,
-cancellation/failed-check/noop guards and the base `GITHUB_TOKEN` writer.
-Submit must receive `BASE` and revalidate repository, PR, head, base and exact
-title/description. This mode grants no fix, ready, promotion or merge authority.
+Publication is not available: submit never runs for a classifier, and no
+workflow here takes the `agent-board-review-result-v1` name, so the checked
+result stays in check's artifact. Submit's pinned helper publishes a native
+`APPROVED` review, which a ruleset accepting Actions-bot approvals could count
+as a merge approval once the draft is marked ready at the same head, whatever
+the classification says. A writer for this mode must publish non-approving
+evidence or the rules must require an approval it cannot give.
 
 The exact consumer contract is [agent-board#680's docs/poll.md](https://github.com/cgwalters-forge/agent-board/blob/71fe8272e70ba8438e46ba43336eed862bf7cdc6/docs/poll.md#draft-review-result-contract).
 Only an actual approving review may produce `APPROVED` with `commit_id`, one
@@ -706,22 +808,13 @@ Categories are `docs`, `dependencies`, `ci`, `mechanical` or
 `narrow_fix_with_test`, not path-derived proof. The consumer still owns its
 deterministic file/line/path/CI vetoes and reservation/run provenance checks.
 
-After that workflow plumbing lands, update the wrapper's helper pins together,
-retain literal privileged dependency pins, and reserve the exact writer job
-name only for independently checked `kind=review` classifier output. Its
-publication must occur within that successful job's latest-attempt interval;
-a skipped, failed, cancelled or unchecked job cannot attest a result. Keep
-head code out of the writer context. Add offline helper fixtures for forged,
-duplicate, oversized and mismatched fields, title/description edits, closed/
-retargeted/moved PRs, explicit draft admission and exact writer provenance
-before exposing the opt-in. Local regressions currently cover rejection and
-the ordinary writer boundaries, not a functioning classifier.
-
-Caller migration is blocked too: do not enable draft intake or rename a
-general job to satisfy the consumer. The four caller children and tracker#1324
-remain separate and disabled until compatibility is proven. No caller
-configuration, permissions, credentials or live reviews change here; the
-wrapper does not yet expose the binary's classifier setting.
+Result fields themselves are checked by the pinned binary, whose fixtures
+cover forged, duplicate, oversized and mismatched fields; this repository's
+tests cover the opt-in, admission, wiring and that submit stays off. A writer
+in a reusable workflow also needs the consumer to accept GitHub's jobs API
+name for it, `CALLER-JOB / agent-board-review-result-v1`, rather than only the
+bare name agent-board's pass matches today. No caller enables the setting
+yet; do not rename a general job to satisfy the consumer.
 
 Runs may edit `.github/` here, so pull requests are reviewed by
 [this repository's caller](.github/workflows/review.yml) of the wrapper

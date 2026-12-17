@@ -17,10 +17,11 @@ const REVIEW: &str = ".github/workflows/cgwalters-review.yml";
 const REVIEW_CALLER: &str = ".github/workflows/review.yml";
 // Both wrappers' agent job, called by local path.
 const AGENT: &str = ".github/workflows/cgwalters-agent.yml";
+const SMOKE: &str = ".github/workflows/secure-host.yml";
 
 // Keep refused legacy inputs declared so callers get an actionable target
-// error, but never forward a provider credential or session listener to the
-// runner-only agent. The executable refusal cases remain in the Node suite.
+// error, and never forward a provider credential to the runner-only agent.
+// The executable refusal cases remain in the Node suite.
 #[test]
 fn runner_only_refused_inputs_and_credential_wiring() {
     let text = read(AGENTIC_JOB);
@@ -60,15 +61,27 @@ fn runner_only_refused_inputs_and_credential_wiring() {
         Some("github-oidc")
     );
     let policy = job(&text, "policy");
-    for forbidden in [
-        line(6, "session:"),
-        "idle-minutes".into(),
-        "inference-provider".into(),
-    ] {
-        assert!(!policy.contains(&forbidden), "policy: {forbidden}");
-    }
-    assert!(workflow["jobs"]["policy"]["with"]["session"].is_badvalue());
+    assert!(!policy.contains("inference-provider"), "policy");
+    // A listening run goes to policy, never for a review; the agent job
+    // reads it from policy's configuration, not an input.
+    let with = &workflow["jobs"]["policy"]["with"];
+    assert_eq!(
+        with["session"].as_str(),
+        Some("${{ inputs.kind != 'review' && inputs.session }}")
+    );
+    assert_eq!(
+        with["idle-minutes"].as_str(),
+        Some("${{ inputs.kind != 'review' && inputs.idle-minutes || '' }}")
+    );
     assert!(workflow["jobs"]["agent"]["with"]["session"].is_badvalue());
+    // A caller configuration can listen without the `session` input, so the
+    // agent job admits it only where the dispatch wrapper says so, and
+    // never for the review wrapper's calls.
+    assert_eq!(
+        workflow["jobs"]["agent"]["with"]["listen"].as_str(),
+        Some("${{ inputs.kind != 'review' && !inputs.research-artifact-only }}")
+    );
+    assert!(!read(REVIEW).contains("listen:"), "review");
     for forbidden in [
         "TAILNET_DOMAIN",
         "session-host",
@@ -80,7 +93,6 @@ fn runner_only_refused_inputs_and_credential_wiring() {
     let agent = read(AGENT);
     for forbidden in [
         "inputs.session",
-        "statedir:",
         "inference-api-key",
         "mcp-token",
         "agent-user",
@@ -88,6 +100,11 @@ fn runner_only_refused_inputs_and_credential_wiring() {
     ] {
         assert!(!agent.contains(forbidden), "agent: {forbidden}");
     }
+    // Tailscale state, for serve's certificate, only for a listening run.
+    assert_eq!(
+        captures(&agent, "statedir: "),
+        ["${{ steps.admit.outputs.listen == 'true' && '/var/lib/tailscale' || '' }}"]
+    );
 }
 
 #[test]
@@ -209,7 +226,10 @@ fn main_pins_use_the_tested_annotation() {
         let text = read(file);
         for (action, r) in own_action_refs(&text) {
             if is_commit(r) {
-                let pin = captures(&text, &format!("uses: jmarrero-forge/actions/{action}@{r}"));
+                let pin = captures(
+                    &text,
+                    &format!("uses: cgwalters-forge/actions/{action}@{r}"),
+                );
                 assert!(
                     pin.iter().all(|c| c.trim() == MAIN_PIN_COMMENT),
                     "{file}: {action}@{r}: {pin:?}"
@@ -221,7 +241,7 @@ fn main_pins_use_the_tested_annotation() {
 
 /// Each (action, ref) of TEXT's calls of this repository's actions.
 fn own_action_refs(text: &str) -> Vec<(&str, &str)> {
-    text.match_indices("uses: jmarrero-forge/actions/")
+    text.match_indices("uses: cgwalters-forge/actions/")
         .filter_map(|(i, prefix)| {
             let rest = &text[i + prefix.len()..];
             let token = &rest[..rest.find(char::is_whitespace).unwrap_or(rest.len())];
@@ -276,6 +296,26 @@ fn job(workflow: &str, name: &str) -> String {
 }
 
 #[test]
+fn dispatch_derives_agent_timeout_from_job_limit() {
+    let workflow = YamlLoader::load_from_str(&read(AGENTIC_JOB))
+        .unwrap()
+        .remove(0);
+    let policy = &workflow["jobs"]["policy"]["with"];
+    assert!(policy["timeout"].is_badvalue(), "use the policy default");
+
+    let agent = YamlLoader::load_from_str(&read(AGENT)).unwrap().remove(0);
+    let timeout = agent["jobs"]["agent"]["timeout-minutes"].as_str().unwrap();
+    let dispatch_limit = timeout
+        .strip_prefix("${{ inputs.prose && 15 || ")
+        .unwrap()
+        .strip_suffix(" }}")
+        .unwrap()
+        .parse::<i64>()
+        .unwrap();
+    assert_eq!(policy["job-timeout-minutes"].as_i64(), Some(dispatch_limit));
+}
+
+#[test]
 fn dispatched_review_keeps_base_policy_and_credential_free_head_access() {
     let workflow = read(AGENTIC_JOB);
     let policy = job(&workflow, "policy");
@@ -285,7 +325,6 @@ fn dispatched_review_keeps_base_policy_and_credential_free_head_access() {
         "allow: ${{ inputs.kind == 'review' && needs.target.outputs.review-allow",
         "inputs.kind == 'review' && needs.target.outputs.review-config",
         "budget: ${{ inputs.kind == 'review' && '500'",
-        "timeout: '75'",
     ] {
         assert!(policy.contains(required), "policy must retain {required}");
     }
@@ -323,35 +362,20 @@ fn dispatched_review_keeps_base_policy_and_credential_free_head_access() {
     assert!(job(&workflow, "apply").contains("inputs.kind != 'review'"));
 }
 
-// jmarrero-forge's broker is on a private tailnet address, which this public
-// repository never writes: the broker is the calling repository's
-// INFERENCE_URL, and the wrappers default only its audience.
 #[test]
 fn broker_defaults_follow_the_tailnet_configuration() {
     let tailnets: serde_json::Value =
         serde_json::from_str(&read("tailscale/tailnets.json")).unwrap();
-    assert_eq!(tailnets["jmarrero-forge"]["proxy"].as_str().unwrap(), "");
+    let broker = tailnets["cgwalters-forge"]["proxy"].as_str().unwrap();
     let review = read(REVIEW);
-    assert_eq!(
-        captures(&review, "\n      inference-url: "),
-        ["${{ vars.INFERENCE_URL }}"; 2]
-    );
-    assert_eq!(
-        captures(&review, "\n      inference-audience: "),
-        ["${{ vars.INFERENCE_AUDIENCE || 'jmarrero-praxis-broker' }}"; 2]
-    );
+    let fallbacks: Vec<_> = review
+        .split("vars.INFERENCE_URL || '")
+        .skip(1)
+        .map(|suffix| suffix.split_once('\'').unwrap().0)
+        .collect();
+    assert_eq!(fallbacks, [broker]);
     let dispatch = read(AGENTIC_JOB);
-    assert_eq!(
-        captures(&dispatch, "\n          BROKER_URL: "),
-        ["${{ vars.INFERENCE_URL }}"]
-    );
-    assert_eq!(
-        captures(&dispatch, "\n          BROKER_AUDIENCE: "),
-        ["jmarrero-praxis-broker"]
-    );
-    for text in [&review, &dispatch] {
-        assert!(!text.contains("http://1"), "no tailnet address is written");
-    }
+    assert_eq!(captures(&dispatch, "\n          BROKER_URL: "), [broker]);
 }
 
 #[test]
@@ -533,7 +557,7 @@ fn admits_first(text: &str, gate: &str) {
     );
     assert!(
         first_steps(body).iter().any(|step| step
-            .strip_prefix("- uses: jmarrero-forge/actions/admit@")
+            .strip_prefix("- uses: cgwalters-forge/actions/admit@")
             .is_some_and(|r| r == "main" || main_pin(r))),
         "{gate} begins with the admit action"
     );
@@ -692,9 +716,7 @@ fn review_wrapper_pins_its_own_actions_by_full_commit() {
             REVIEW,
             &["admit", "deployment", "tailscale", "tailscale"][..],
         ),
-        // secure-host carries no identity and stays at upstream's commit
-        // pin, the only owner workflows-check accepts for it.
-        (AGENT, &["tailscale"]),
+        (AGENT, &["tailscale", "secure-host"]),
     ] {
         let text = read(file);
         let refs = own_action_refs(&text);
@@ -706,25 +728,26 @@ fn review_wrapper_pins_its_own_actions_by_full_commit() {
         for (action, r) in refs {
             assert!(is_commit(r), "{file}: {action}: {r}");
         }
-        for r in captures(&text, "uses: jmarrero-forge/actions/tailscale@") {
+        for r in captures(&text, "uses: cgwalters-forge/actions/tailscale@") {
             assert!(main_pin(r), "{file}: {r}");
         }
     }
 }
 
-// Unlike upstream's, our dispatch wrapper pins its own actions for every
-// kind: our broker admits it at the commit its caller pins.
 #[test]
-fn dispatch_wrapper_pins_its_own_actions_for_every_kind() {
+fn dispatch_wrapper_still_follows_main_for_its_own_actions() {
     let workflow = read(AGENTIC_JOB);
     let refs = own_action_refs(&workflow);
+    assert_eq!(
+        refs.iter()
+            .copied()
+            .filter(|(_, r)| *r == "main")
+            .collect::<Vec<_>>(),
+        [("admit", "main"), ("deployment", "main")]
+    );
     assert_eq!(refs.len(), 5);
-    for (action, r) in refs {
+    for (action, r) in refs.into_iter().filter(|(_, r)| *r != "main") {
         assert!(is_commit(r), "{action}: {r}");
-    }
-    for r in captures(&workflow, "uses: jmarrero-forge/actions/") {
-        let r = r.split_once('@').unwrap().1;
-        assert!(main_pin(r), "{r}");
     }
 }
 
@@ -752,6 +775,67 @@ fn both_wrappers_grant_check_exactly_what_its_jobs_ask_for() {
         assert!(granted, "{file}");
         assert!(!check.contains("secrets"), "{file}");
     }
+}
+
+// From v0.6.20 check.yml refuses a replacement series whose push request has
+// an open checkpoint its last commit lacks, unless `agent-exit` says the run
+// stopped at a limit (3 or 124): without it a fix run stopped there loses
+// its checked recovery artifact.
+// Every check call takes the exit of the job whose proposals it checks.
+#[test]
+fn every_check_call_gets_the_agent_exit_so_a_stopped_fix_run_can_recover() {
+    let agent = yaml(&read(AGENT));
+    assert_eq!(
+        agent["on"]["workflow_call"]["outputs"]["exit"]["value"].as_str(),
+        Some("${{ jobs.agent.outputs.exit }}")
+    );
+    assert!(agent["jobs"]["agent"]["outputs"]["exit"].as_str().is_some());
+    let mut calls = 0;
+    for file in [AGENTIC_JOB, REVIEW, SMOKE] {
+        let workflow = yaml(&read(file));
+        let jobs = workflow["jobs"].as_hash().unwrap();
+        for (name, check) in jobs {
+            let name = name.as_str().unwrap();
+            if !check["uses"]
+                .as_str()
+                .is_some_and(|uses| uses.contains("/check.yml@"))
+            {
+                continue;
+            }
+            calls += 1;
+            let producer = check["with"]["safe-outputs-artifact-id"]
+                .as_str()
+                .and_then(|v| v.strip_prefix("${{ needs."))
+                .and_then(|v| v.strip_suffix(".outputs.safe-outputs-artifact-id }}"))
+                .unwrap_or_else(|| panic!("{file} {name}: proposals not from a needed job"));
+            assert_eq!(
+                check["with"]["agent-exit"].as_str(),
+                Some(format!("${{{{ needs.{producer}.outputs.exit }}}}").as_str()),
+                "{file} {name}"
+            );
+            let needs = match &check["needs"] {
+                Yaml::String(one) => vec![one.as_str()],
+                many => many
+                    .as_vec()
+                    .unwrap()
+                    .iter()
+                    .filter_map(Yaml::as_str)
+                    .collect(),
+            };
+            assert!(needs.contains(&producer), "{file} {name}: needs {producer}");
+            let producer = &workflow["jobs"][producer];
+            assert!(
+                producer["uses"].as_str() == Some("./.github/workflows/cgwalters-agent.yml")
+                    || producer["outputs"]["exit"].as_str().is_some(),
+                "{file} {name}: the agent job exposes no exit"
+            );
+        }
+    }
+    assert_eq!(calls, 4);
+}
+
+fn yaml(text: &str) -> Yaml {
+    YamlLoader::load_from_str(text).unwrap().remove(0)
 }
 
 /// Each (scope, level) of every `permissions:` block at indent 4.
@@ -880,9 +964,10 @@ fn composed_review_links_its_pinned_helper_to_the_agent_job() {
     assert!(submit.contains(&line(10, "AGENT_JOB: ${{ needs.agent.outputs.job }}")));
 }
 
-// The bounds, comments aside: comment-only outputs for this repository's
-// main, automatic events for any role (the shared workflow's `if:` narrows
-// them to owner, members and collaborators), `/review` only from writers.
+// The bounds, comments aside: the verdict comment and its inline findings
+// for this repository's main, automatic events for any role (the shared
+// workflow's `if:` narrows them to owner, members and collaborators),
+// `/review` only from writers.
 fn bounds(name: &str) -> String {
     read(&format!("workflow/{name}.toml"))
         .split('\n')
@@ -896,12 +981,13 @@ fn common(repos: &str) -> String {
         r#"hosts = ["github.com"]
 repos = {repos}
 bases = ["main"]
-max_outputs = 1
+max_outputs = 11
 max_patch_bytes = 1024
 max_patch_files = 1
 [github.outputs]
 add_comment = {{ max = 1 }}
 noop = {{ max = 1 }}
+create_pull_request_review_comment = {{ max = 10 }}
 [github.trigger]"#
     )
 }
@@ -921,7 +1007,7 @@ fn one_repository(repos: &str) -> bool {
 }
 
 #[test]
-fn review_bounds_admit_one_comment_on_this_repository_only() {
+fn review_bounds_admit_one_review_on_this_repository_only() {
     let review = bounds("review");
     let command = bounds("review-command");
     let repos = review
@@ -954,46 +1040,38 @@ commands = ["/review"]"#,
     );
 }
 
-// agentic-job's own task at the called tag, not agent-board's: that one says
-// no person approves after the review, but whether one does here is the
-// owner's merge policy (.github/agentic-job/merge.toml, `person` without
-// it), which the run appends to the task.
+// Both code review paths use the same pin from reviewed wrapper code, and
+// keep the caller's workflow/review.md so an unmigrated full task still
+// renders after the shared one.
 #[test]
-fn review_task_treats_the_head_as_hostile_and_defers_to_the_merge_policy() {
-    let task = read("workflow/review.md");
-    for contract in [
-        "hostile",
-        "Do not modify code",
-        "exact admitted head SHA",
-        "VERDICT: APPROVE",
-        "VERDICT: CHANGES",
-        "stated under \"Merge policy\"",
-        "Your output is only a comment",
+fn code_reviews_share_a_pinned_task() {
+    const SHARED: &str = "cgwalters-forge/tracker@b56f9b0bf873ef671411aed3a0ae94a9178b1a2d";
+    const TASK: &str = "workflow/review.md";
+    for (wrapper, shared) in [
+        (REVIEW, SHARED.to_string()),
+        (
+            AGENTIC_JOB,
+            // Policy refuses a shared task for a draft classifier.
+            format!(
+                "${{{{ inputs.kind == 'review' && !inputs.review-draft-classifier && '{SHARED}' || '' }}}}"
+            ),
+        ),
     ] {
-        assert!(task.contains(contract), "{contract}");
+        let workflow = YamlLoader::load_from_str(&read(wrapper)).unwrap().remove(0);
+        let inputs = &workflow["jobs"]["policy"]["with"];
+        assert_eq!(
+            inputs["review-shared-task"].as_str(),
+            Some(shared.as_str()),
+            "{wrapper}"
+        );
+        assert_eq!(inputs["review-task"].as_str(), Some(TASK), "{wrapper}");
+        if wrapper == REVIEW {
+            let prose = &workflow["jobs"]["prose-policy"]["with"];
+            assert!(prose["review-shared-task"].is_badvalue());
+            assert_eq!(prose["review-task"].as_str(), Some("workflow/prose.md"));
+        }
     }
-    for claim in [
-        "no person approves after you",
-        "the merge gate for every change here",
-    ] {
-        assert!(!task.contains(claim), "{claim}");
-    }
-}
-
-#[test]
-fn review_task_requires_project_visibility_before_claiming_missing_membership() {
-    let task = read("workflow/review.md");
-    let task = task.split_whitespace().collect::<Vec<_>>().join(" ");
-    for contract in [
-        "An empty `gh issue view --json projectItems` result is not proof",
-        "same token can read the exact target Project",
-        "complete membership query",
-        "membership could not be verified",
-        "Do not turn that uncertainty into a missing-membership finding or blocker",
-        "Do not request broader credentials",
-    ] {
-        assert!(task.contains(contract), "{contract}");
-    }
+    assert!(read(TASK).contains("## Merge policy"));
 }
 
 // agentic-job is called at one release: check, apply, prepare and run
@@ -1004,18 +1082,9 @@ fn review_task_requires_project_visibility_before_claiming_missing_membership() 
 #[test]
 fn agentic_job_is_called_at_one_release_our_own_actions_at_main() {
     let workflow = read(AGENTIC_JOB);
-    // Ours calls agentic-job from cgwalters-forge and its own actions here.
-    let refs: Vec<_> = captures(&workflow, "uses: ")
+    let refs: Vec<_> = captures(&workflow, "uses: cgwalters-forge/")
         .into_iter()
         .filter_map(|rest| {
-            rest.strip_prefix("cgwalters-forge/agentic-job/")
-                .map(|rest| ("agentic-job/", rest))
-                .or_else(|| {
-                    rest.strip_prefix("jmarrero-forge/actions/")
-                        .map(|rest| ("actions/", rest))
-                })
-        })
-        .filter_map(|(repo, rest)| {
             let (token, comment) = rest
                 .split_once(' ')
                 .map_or((rest, None), |(t, c)| (t, Some(c)));
@@ -1028,11 +1097,10 @@ fn agentic_job_is_called_at_one_release_our_own_actions_at_main() {
             token
                 .rsplit_once('@')
                 .filter(|(path, r)| !path.is_empty() && !r.is_empty())
-                .map(|(path, r)| (format!("{repo}{path}"), r))
         })
         .collect();
     assert_eq!(
-        refs.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(),
+        refs.iter().map(|r| r.0).collect::<Vec<_>>(),
         [
             "actions/admit",
             "actions/admit",
@@ -1209,17 +1277,9 @@ fn configuration_repository_defaults_to_deployment_json_after_the_input_and_the_
         10,
         "AGENT_CONFIG_REPO: ${{ inputs.agent-config-repo || vars.AGENT_CONFIG_REPO || steps.deployment.outputs.agent-config-repo }}"
     )));
-    // Pinned by commit, unlike upstream's @main (see the wrapper).
-    let target = job(&workflow, "target");
-    let pin = captures(
-        &target,
-        "\n      - uses: jmarrero-forge/actions/deployment@",
-    );
-    assert!(pin.iter().all(|r| main_pin(r)), "{pin:?}");
-    assert!(target.contains(&format!(
-        "\n      - uses: jmarrero-forge/actions/deployment@{}\n        id: deployment\n",
-        pin[0]
-    )));
+    assert!(job(&workflow, "target").contains(
+        "\n      - uses: cgwalters-forge/actions/deployment@main\n        id: deployment\n"
+    ));
     let action = read("deployment/action.yml");
     assert!(line_then(
         &action,
@@ -1250,7 +1310,7 @@ fn model_defaults_to_deployment_json_after_the_input_and_the_variable() {
         6,
         "agent-model: ${{ steps.deployment.outputs.agent-model }}"
     )));
-    let deployment = "\n      - uses: jmarrero-forge/actions/deployment@";
+    let deployment = "\n      - uses: cgwalters-forge/actions/deployment@";
     assert!(admit.match_indices(deployment).any(|(i, _)| {
         admit[i + deployment.len()..]
             .split_once('\n')
@@ -1345,7 +1405,11 @@ fn safe_output_contract_keeps_caller_bounds_counts_and_apply_token() {
     )));
     let review = read(REVIEW);
     let review_policy = job(&review, "policy");
-    assert!(review_policy.contains(&line(6, "max-outputs: '1'")));
+    assert!(review_policy.contains(&line(
+        6,
+        "outputs: add_comment,noop,create_pull_request_review_comment"
+    )));
+    assert!(review_policy.contains(&line(6, "max-outputs: '11'")));
     assert!(review_policy.contains(&line(
         6,
         "allow: ${{ github.event_name == 'issue_comment' && 'workflow/review-command.toml' || 'workflow/review.toml' }}"
@@ -1357,7 +1421,11 @@ fn safe_output_contract_keeps_caller_bounds_counts_and_apply_token() {
             "SAFE_OUTPUTS_PAT: ${{ secrets.SAFE_OUTPUTS_PAT }}"
         )));
         assert!(apply.contains(&line(6, "policy: ${{ toJSON(needs.policy.outputs) }}")));
-        assert!(apply.contains(&line(6, "check: ${{ toJSON(needs.check) }}")));
+        if workflow == &dispatch {
+            assert!(apply.contains("&& toJSON(needs.check) ||"));
+        } else {
+            assert!(apply.contains(&line(6, "check: ${{ toJSON(needs.check) }}")));
+        }
         for name in ["register", "agent", "check"] {
             assert!(!job(workflow, name).contains("SAFE_OUTPUTS_PAT"), "{name}");
         }
@@ -1370,7 +1438,7 @@ fn safe_output_contract_keeps_caller_bounds_counts_and_apply_token() {
 fn agent_joins_the_tailnet_with_the_register_jobs_key() {
     let agent = job(&read(AGENT), "agent");
     assert!(agent.contains(
-        "\n      - name: Join the tailnet\n        uses: jmarrero-forge/actions/tailscale@"
+        "\n      - name: Join the tailnet\n        id: tailnet\n        uses: cgwalters-forge/actions/tailscale@"
     ));
     assert!(agent.contains(&line(10, "authkey: ${{ secrets.TAILNET_KEY }}")));
     for file in [AGENTIC_JOB, REVIEW] {

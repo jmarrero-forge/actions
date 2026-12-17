@@ -44,7 +44,7 @@ runner-labels:
     cd "{{ justfile_directory() }}" && cargo run --quiet --locked --bin runner-labels -- "$OLDPWD/.github/workflows"
 
 test:
-    cd "{{ justfile_directory() }}" && JUST="{{ just_executable() }}" cargo test --locked
+    cd "{{ justfile_directory() }}" && JUST="{{ just_executable() }}" cargo test --locked --features secure-host
 
 # Opt-in real zizmor regression: GH_TOKEN and installed zizmor (or ZIZMOR).
 test-online-self-pins:

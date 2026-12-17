@@ -7,19 +7,15 @@ use std::process::{Command, Stdio};
 
 use yaml_rust2::{Yaml, YamlLoader};
 
-// What both wrappers call, by immutable commit with its tag as a comment: a
-// release, or, when a caller needs an unreleased fix, a commit of main with
-// the tag of its CI build (`build-DIGEST`), which zizmor's ref-version-mismatch
-// audit resolves. A bump changes this, the six calls, the smoke job's two and
-// the README.
-const PIN: &str = "740ff7ff4dcef59dcb0619eb14d0e357c3193f62 # v0.6.15";
-const PROSE_PIN: &str = PIN;
+// The review, dispatch and smoke workflows use one release.
+const PIN: &str = "597ef5d517f7141584dad949e29ca3b35b82b212 # v0.6.24";
 const REVIEW: &str = ".github/workflows/cgwalters-review.yml";
 const DISPATCH: &str = ".github/workflows/cgwalters-agentic-job.yml";
 // Both wrappers' agent job, called by local path.
 const AGENT: &str = ".github/workflows/cgwalters-agent.yml";
 const SMOKE: &str = ".github/workflows/secure-host.yml";
 const LOCAL_HOST: &str = "./.agentic-job-source/secure-host";
+const HOST_CONFIG_COMMAND: &str = "agentic-job config --host --prepared --from .agentic-job/config.toml --string \"host.env.PATH=$RUNNER_TEMP/agentic-job-bin:/usr/local/bin:/usr/bin:/bin:$RUNNER_TEMP/agent-home/.local/bin\" > \"$RUNNER_TEMP/agentic-job-host.toml\"\n";
 
 // Moving a tag or substituting another action must not change privileged setup.
 // Normalize only the validated host call so all existing assertions cover both forms.
@@ -91,6 +87,7 @@ fn excludes(text: &str, forbidden: &[&str]) {
 enum Expr {
     Literal(Yaml),
     Path(String),
+    Property(Box<Expr>, String),
     Not(Box<Expr>),
     Binary(&'static str, Box<Expr>, Box<Expr>),
     Call(String, Vec<Expr>),
@@ -169,7 +166,17 @@ impl<'a> Parser<'a> {
                     assert!(self.take(","));
                 }
             }
-            Expr::Call(name, args)
+            let mut expr = Expr::Call(name, args);
+            while self.take(".") {
+                let end = self
+                    .0
+                    .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+                    .unwrap_or(self.0.len());
+                assert!(end > 0, "missing property name: {}", self.0);
+                expr = Expr::Property(Box::new(expr), self.0[..end].to_owned());
+                self.0 = &self.0[end..];
+            }
+            expr
         } else {
             match name.as_str() {
                 "true" => Expr::Literal(Yaml::Boolean(true)),
@@ -209,6 +216,7 @@ impl Expr {
         match self {
             Self::Literal(v) => v.clone(),
             Self::Path(path) => context.get(path.as_str()).cloned().unwrap_or(Yaml::Null),
+            Self::Property(expr, key) => expr.eval(context)[key.as_str()].clone(),
             Self::Not(expr) => Yaml::Boolean(!truthy(&expr.eval(context))),
             Self::Binary(op, left, right) => {
                 let left = left.eval(context);
@@ -236,6 +244,9 @@ impl Expr {
                         .unwrap_or(Yaml::Boolean(false)),
                     ("always", []) => Yaml::Boolean(true),
                     ("fromJSON", [value]) => yaml(&string(value)),
+                    ("format", [Yaml::String(template), value]) => {
+                        Yaml::String(template.replace("{0}", &string(value)))
+                    }
                     ("startsWith", [value, prefix]) => Yaml::Boolean(
                         string(value)
                             .to_ascii_lowercase()
@@ -279,6 +290,10 @@ fn session_dispatch_gets_triage_policy_inputs() {
     let resolve = |kind: &str| -> BTreeMap<String, String> {
         let context = BTreeMap::from([
             ("inputs.kind", Yaml::String(kind.to_owned())),
+            (
+                "needs.target.outputs.item-kind",
+                Yaml::String("issue".into()),
+            ),
             // The scripted agent, so fake-profile resolves too.
             (
                 "needs.target.outputs.agent",
@@ -321,17 +336,6 @@ fn session_dispatch_gets_triage_policy_inputs() {
 fn triage_outputs_from_allow_widens_only_triage() {
     let workflow = yaml(&read(DISPATCH));
     let policy = &workflow["jobs"]["policy"]["with"];
-    let expr = |key: &str| {
-        policy[key]
-            .as_str()
-            .unwrap()
-            .trim()
-            .strip_prefix("${{")
-            .unwrap()
-            .strip_suffix("}}")
-            .unwrap()
-            .to_owned()
-    };
     let fixed = [
         ("review", "add_comment,noop"),
         (
@@ -348,7 +352,13 @@ fn triage_outputs_from_allow_widens_only_triage() {
     ];
     for (kind, want) in fixed {
         for mode in [None, Some(false), Some(true)] {
-            let mut context = BTreeMap::from([("inputs.kind", Yaml::String(kind.into()))]);
+            let mut context = BTreeMap::from([
+                ("inputs.kind", Yaml::String(kind.into())),
+                (
+                    "needs.target.outputs.item-kind",
+                    Yaml::String("issue".into()),
+                ),
+            ]);
             if let Some(mode) = mode {
                 context.insert("inputs.triage-outputs-from-allow", Yaml::Boolean(mode));
             }
@@ -358,16 +368,651 @@ fn triage_outputs_from_allow_widens_only_triage() {
                 want
             };
             assert_eq!(
-                string(&value(&expr("outputs"), &context)),
+                string(&workflow_value(&policy["outputs"], &context)),
                 want,
                 "{kind} {mode:?}"
             );
             // The cap stays as it was, whatever the bounds allow.
             assert_eq!(
-                string(&value(&expr("max-outputs"), &context)),
+                string(&workflow_value(&policy["max-outputs"], &context)),
                 if kind == "review" { "1" } else { "3" },
                 "{kind} {mode:?}"
             );
+            assert_eq!(
+                truthy(&workflow_value(&policy["apply-partial"], &context)),
+                ["implement", "research", "triage", "session"].contains(&kind),
+                "{kind} {mode:?}"
+            );
+        }
+    }
+    for item_kind in ["pull-request", ""] {
+        let context = BTreeMap::from([
+            ("inputs.kind", Yaml::String("triage".into())),
+            ("inputs.triage-outputs-from-allow", Yaml::Boolean(true)),
+            (
+                "needs.target.outputs.item-kind",
+                Yaml::String(item_kind.into()),
+            ),
+        ]);
+        assert_eq!(
+            string(&workflow_value(&policy["outputs"], &context)),
+            "add_comment,noop,missing_tool,missing_data"
+        );
+        assert!(!truthy(&workflow_value(&policy["apply-partial"], &context)));
+    }
+}
+
+// A fix asks for a comment only when the caller opts in: policy refuses
+// the whole run when the bounds lack one, so the default stays push-only.
+#[test]
+fn fix_comment_widens_only_fix() {
+    let workflow = yaml(&read(DISPATCH));
+    let policy = &workflow["jobs"]["policy"]["with"];
+    for (kind, mode, want) in [
+        (
+            "fix",
+            None,
+            "push_to_pull_request_branch,noop,missing_tool,missing_data",
+        ),
+        (
+            "fix",
+            Some(false),
+            "push_to_pull_request_branch,noop,missing_tool,missing_data",
+        ),
+        (
+            "fix",
+            Some(true),
+            "push_to_pull_request_branch,add_comment,noop,missing_tool,missing_data",
+        ),
+        (
+            "implement",
+            Some(true),
+            "create_pull_request,noop,missing_tool,missing_data",
+        ),
+    ] {
+        let mut context = BTreeMap::from([("inputs.kind", Yaml::String(kind.into()))]);
+        if let Some(mode) = mode {
+            context.insert("inputs.fix-comment", Yaml::Boolean(mode));
+        }
+        assert_eq!(
+            string(&workflow_value(&policy["outputs"], &context)),
+            want,
+            "{kind} {mode:?}"
+        );
+    }
+}
+
+fn workflow_value(source: &Yaml, context: &BTreeMap<&str, Yaml>) -> Yaml {
+    value(
+        source
+            .as_str()
+            .unwrap()
+            .trim()
+            .strip_prefix("${{")
+            .unwrap()
+            .strip_suffix("}}")
+            .unwrap(),
+        context,
+    )
+}
+
+#[test]
+fn fix_apply_requires_validation_of_the_same_comment_artifact() {
+    let workflow = yaml(&read(DISPATCH));
+    let apply = &workflow["jobs"]["apply"];
+    let routing = Yaml::String(
+        string(&apply["with"]["check"]).replace("toJSON(needs.check)", "needs.check-json"),
+    );
+    let checked = r#"{"result":"success","outputs":{"artifact-id":"123","has-patch":"false"}}"#;
+    for (opt_in, validation, validated_id, applies) in [
+        (false, "skipped", "", true),
+        (true, "success", "123", true),
+        (true, "success", "456", false),
+        (true, "failure", "", false),
+        (true, "skipped", "", false),
+    ] {
+        let context = BTreeMap::from([
+            ("inputs.kind", Yaml::String("fix".into())),
+            ("inputs.fix-comment", Yaml::Boolean(opt_in)),
+            (
+                "needs.target.outputs.item-kind",
+                Yaml::String("pull-request".into()),
+            ),
+            ("needs.check.result", Yaml::String("success".into())),
+            (
+                "needs.check.outputs.artifact-id",
+                Yaml::String("123".into()),
+            ),
+            ("needs.check-json", Yaml::String(checked.into())),
+            ("needs.advisory.result", Yaml::String(validation.into())),
+            (
+                "needs.advisory.outputs.artifact-id",
+                Yaml::String(validated_id.into()),
+            ),
+        ]);
+        assert_eq!(
+            string(&workflow_value(&routing, &context)) == checked,
+            applies,
+            "opt-in {opt_in}, validation {validation}, validated id {validated_id}"
+        );
+    }
+}
+
+// Use the pinned policy/check tools and comment handler, with no forge writes.
+#[test]
+#[ignore = "requires pinned agentic-job on PATH, AGENTIC_JOB_APPLY and GH_AW_ADD_COMMENT pointing to the pinned workflow and handler"]
+fn fix_comment_only_publication() {
+    use serde_json::{Value, json};
+
+    let workflow = yaml(&read(DISPATCH));
+    let jobs = &workflow["jobs"];
+    let dir = tempfile::tempdir().unwrap();
+    let cli = |args: &[&str]| {
+        Command::new("agentic-job")
+            .args(args)
+            .current_dir(dir.path())
+            .env_remove("GH_TOKEN")
+            .env_remove("GITHUB_TOKEN")
+            .output()
+            .unwrap()
+    };
+    assert_eq!(cli(&["--version"]).stdout, b"agentic-job 0.6.16\n");
+    fs::write(
+        dir.path().join("allow.toml"),
+        r#"
+hosts = ["github.com"]
+repos = ["example/listed"]
+bases = ["main"]
+max_outputs = 3
+max_patch_bytes = 1048576
+max_patch_files = 50
+[github.outputs]
+push_to_pull_request_branch = { max = 1, branches = ["fix/**"], own_author = "fix-bot" }
+add_comment = { max = 1 }
+noop = { max = 1 }
+missing_tool = { max = 1 }
+missing_data = { max = 1 }
+"#,
+    )
+    .unwrap();
+    let mut context = BTreeMap::from([("inputs.kind", Yaml::String("fix".into()))]);
+    let compile = |context: &BTreeMap<&str, Yaml>, repo: &str| {
+        cli(&[
+            "policy",
+            "--allow",
+            "allow.toml",
+            "--repo",
+            repo,
+            "--output-repo",
+            repo,
+            "--clone-url",
+            &format!("https://github.com/{repo}"),
+            "--base",
+            "fix/topic",
+            "--pull-request",
+            "7",
+            "--head",
+            &"a".repeat(40),
+            "--pull-author",
+            "fix-bot",
+            "--kind",
+            "branch",
+            "--outputs",
+            &string(&workflow_value(&jobs["policy"]["with"]["outputs"], context)),
+            "--max-outputs",
+            "3",
+        ])
+    };
+    let own = compile(&context, "example/unlisted");
+    assert!(own.status.success(), "{own:?}");
+    let own: Value = serde_json::from_slice(&own.stdout).unwrap();
+    assert_eq!(
+        own["safe_outputs"]["push_to_pull_request_branch"]["author"],
+        "fix-bot"
+    );
+    assert!(own["safe_outputs"]["add_comment"].is_null());
+    context.insert("inputs.fix-comment", Yaml::Boolean(true));
+    let refused = compile(&context, "example/unlisted");
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("own_author's pull request"));
+    let listed = compile(&context, "example/listed");
+    assert!(listed.status.success(), "{listed:?}");
+    fs::write(dir.path().join("policy.json"), listed.stdout).unwrap();
+    for folder in ["proposals", "advisory"] {
+        fs::create_dir(dir.path().join(folder)).unwrap();
+    }
+
+    let upstream_apply =
+        yaml(&fs::read_to_string(std::env::var_os("AGENTIC_JOB_APPLY").unwrap()).unwrap());
+    let routing = Yaml::String(
+        string(&jobs["apply"]["with"]["check"]).replace("toJSON(needs.check)", "needs.check-json"),
+    );
+    let banner = "Fix run report:";
+    for (body, admitted) in [
+        ("/review".into(), false),
+        (
+            format!("{banner}\n\nNo patch: waiting on a prerequisite.\n\n/review"),
+            true,
+        ),
+    ] {
+        let proposal = json!({"type": "add_comment", "body": body});
+        fs::write(
+            dir.path().join("proposals/outputs.jsonl"),
+            format!("{proposal}\n"),
+        )
+        .unwrap();
+        let collected = cli(&[
+            "collect",
+            "--policy",
+            "policy.json",
+            "--outputs",
+            "proposals",
+            "--collected",
+            "collected.json",
+        ]);
+        assert!(collected.status.success(), "{collected:?}");
+        let checked = cli(&[
+            "check",
+            "--policy",
+            "policy.json",
+            "--outputs",
+            "proposals",
+            "--collected",
+            "collected.json",
+            "--report",
+            "report.json",
+            "--run-id",
+            "101",
+            "--comment-repo",
+            "example/listed",
+            "--comment-target",
+            "7",
+        ]);
+        assert!(checked.status.success(), "{checked:?}");
+        let report: Value =
+            serde_json::from_slice(&fs::read(dir.path().join("report.json")).unwrap()).unwrap();
+        assert!(report["patch"].is_null());
+        assert_eq!(report["items"][0]["body"], body);
+        fs::write(
+            dir.path().join("advisory/agent_output.json"),
+            json!({"items": report["items"]}).to_string(),
+        )
+        .unwrap();
+        let validation = Command::new("node")
+            .args([
+                "-e",
+                "new Function('core', process.argv[1])({setOutput: (k, v) => console.log(v)})",
+                &string(&jobs["advisory"]["steps"][1]["with"]["script"]),
+            ])
+            .env("RUNNER_TEMP", dir.path())
+            .env("PROFILE", "fix")
+            .env("BANNER", banner)
+            .env("ARTIFACT_ID", "123")
+            .output()
+            .unwrap();
+        assert_eq!(validation.status.success(), admitted, "{validation:?}");
+        for (key, val) in [
+            ("needs.check.result", "success"),
+            ("needs.check.outputs.artifact-id", "123"),
+            (
+                "needs.check-json",
+                r#"{"result":"success","outputs":{"artifact-id":"123","has-patch":"false"}}"#,
+            ),
+            (
+                "needs.advisory.result",
+                if admitted { "success" } else { "failure" },
+            ),
+            (
+                "needs.advisory.outputs.artifact-id",
+                std::str::from_utf8(&validation.stdout).unwrap().trim(),
+            ),
+            ("inputs.agent", r#"{"outputs":{"exit":"0"}}"#),
+            (
+                "inputs.policy",
+                r#"{"external-run-id":"","proposals-artifact":"","apply-partial":"false","expect-check-refusal":""}"#,
+            ),
+        ] {
+            context.insert(key, Yaml::String(val.into()));
+        }
+        assert!(truthy(&workflow_value(&jobs["advisory"]["if"], &context)));
+        context.insert("inputs.check", workflow_value(&routing, &context));
+        assert_eq!(
+            truthy(&workflow_value(
+                &upstream_apply["jobs"]["apply"]["if"],
+                &context
+            )),
+            admitted
+        );
+        if !admitted {
+            continue;
+        }
+        // Run the pinned handler's real formatting up to the API call.
+        let delivery = Command::new("node")
+            .args(["-e", r#"
+const assert = require('node:assert/strict');
+global.core = { info() {}, warning() {}, debug() {}, error() {} };
+global.context = { repo: { owner: 'example', repo: 'listed' }, payload: {},
+  serverUrl: 'https://github.com', runId: 101, eventName: 'workflow_dispatch' };
+global.github = { rest: { issues: { createComment: async ({owner, repo, issue_number, body}) => {
+  assert.deepEqual([owner, repo, issue_number], ['example', 'listed', 7]);
+  console.log(body);
+  return { data: { id: 10, html_url: 'https://github.com/example/listed/pull/7#issuecomment-10' } };
+} } } };
+(async () => {
+  const handler = await require(process.env.GH_AW_ADD_COMMENT).main({ target: '7', 'target-repo': 'example/listed', mentions: false });
+  assert.equal((await handler(JSON.parse(process.argv[1]))).success, true);
+})().catch(err => { console.error(err); process.exitCode = 1; });
+"#, &report["items"][0].to_string()])
+            .env_remove("GH_AW_COMMANDS")
+            .env("GITHUB_REPOSITORY", "example/caller")
+            .env("GITHUB_REPOSITORY_ID", "1")
+            .env("GITHUB_RUN_ID", "101")
+            .env("GITHUB_RUN_ATTEMPT", "1")
+            .env("GITHUB_JOB", "apply")
+            .env("GH_AW_WORKFLOW_ID", "agentic-job")
+            .env("GH_AW_JOB_CHECK_RUN_ID", "2")
+            .output().unwrap();
+        assert!(delivery.status.success(), "{delivery:?}");
+        let delivered = String::from_utf8(delivery.stdout).unwrap();
+        assert!(delivered.starts_with(&format!("{body}\n\n")), "{delivered}");
+    }
+}
+
+// Run against the release binary and apply.yml at PIN. Only evaluate the
+// jobs' gates: never run a handler or use a forge credential in this test.
+#[test]
+#[ignore = "requires the pinned agentic-job binary on PATH and AGENTIC_JOB_APPLY pointing to its apply.yml"]
+fn pr_triage_checker_and_apply_retry_stay_advisory() {
+    use serde_json::{Value, json};
+
+    let jobs = &yaml(&read(DISPATCH))["jobs"];
+    let apply = yaml(&fs::read_to_string(std::env::var_os("AGENTIC_JOB_APPLY").unwrap()).unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let cli = |args: &[&str]| {
+        Command::new("agentic-job")
+            .args(args)
+            .current_dir(dir.path())
+            .env_remove("GH_TOKEN")
+            .env_remove("GITHUB_TOKEN")
+            .output()
+            .unwrap()
+    };
+    assert_eq!(
+        String::from_utf8_lossy(&cli(&["--version"]).stdout).trim(),
+        "agentic-job 0.6.16"
+    );
+    fs::write(
+        dir.path().join("allow.toml"),
+        r#"
+hosts = ["github.com"]
+repos = ["example/repo"]
+bases = ["main"]
+max_outputs = 3
+max_patch_bytes = 1048576
+max_patch_files = 50
+[github.outputs]
+add_comment = { max = 1 }
+noop = { max = 1 }
+missing_tool = { max = 1 }
+missing_data = { max = 1 }
+close_pull_request = { max = 1 }
+create_issue = { max = 1 }
+"#,
+    )
+    .unwrap();
+    let mut context = BTreeMap::from([
+        ("inputs.kind", Yaml::String("triage".into())),
+        ("inputs.triage-outputs-from-allow", Yaml::Boolean(true)),
+        ("needs.target.outputs.base", Yaml::String("main".into())),
+        (
+            "needs.target.outputs.item-kind",
+            Yaml::String("pull-request".into()),
+        ),
+        ("needs.policy.result", Yaml::String("success".into())),
+    ]);
+    let policy = &jobs["policy"]["with"];
+    let compile = |item_kind: &str| {
+        let mut context = context.clone();
+        context.insert(
+            "needs.target.outputs.item-kind",
+            Yaml::String(item_kind.into()),
+        );
+        let compiled = cli(&[
+            "policy",
+            "--allow",
+            "allow.toml",
+            "--repo",
+            "example/repo",
+            "--clone-url",
+            "https://github.com/example/repo",
+            "--base",
+            &string(&workflow_value(&policy["base"], &context)),
+            "--kind",
+            &string(&workflow_value(&policy["kind"], &context)),
+            "--outputs",
+            &string(&workflow_value(&policy["outputs"], &context)),
+            "--max-outputs",
+            &string(&workflow_value(&policy["max-outputs"], &context)),
+        ]);
+        assert!(
+            compiled.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        compiled.stdout
+    };
+    let advisory_policy = compile("pull-request");
+    let widened_issue_policy = compile("issue");
+    // The evaluator takes the check context already serialized by toJSON.
+    let check_input = Yaml::String(
+        jobs["apply"]["with"]["check"]
+            .as_str()
+            .unwrap()
+            .replace("toJSON(needs.check)", "needs.check-json"),
+    );
+    context.insert(
+        "inputs.policy",
+        Yaml::String(
+            json!({
+                "external-run-id": "", "proposals-artifact": "", "expect-check-refusal": "",
+                "apply-partial": string(&workflow_value(&policy["apply-partial"], &context)),
+                "notify": string(&workflow_value(&policy["notify"], &context)), "notified": "true"
+            })
+            .to_string(),
+        ),
+    );
+
+    fs::create_dir(dir.path().join("proposals")).unwrap();
+    fs::create_dir(dir.path().join("advisory")).unwrap();
+    let head = "a".repeat(40);
+    let banner = format!("Advisory recommendation for PR head {head}.");
+    // agent-board's pinned disposition parser only considers comments
+    // starting with this fence. Include a matching, actionable disposition.
+    let fence = "```agent-board-pr-triage\n";
+    let grant = format!(
+        "{fence}{}\n```",
+        json!({
+            "head":head, "run":101, "decision":"more-rounds", "reason":"Retry the repair", "question":null
+        })
+    );
+    let comment = |body: &str| json!({"type":"add_comment", "repo":"example/repo", "item_number":7, "body":body});
+    for (proposal, accepted, advisory) in [
+        (
+            json!({"type":"close_pull_request", "repo":"example/repo", "pull_request_number":7, "body":"Obsolete."}),
+            false,
+            false,
+        ),
+        (
+            json!({"type":"create_issue", "repo":"example/repo", "title":"Replacement", "body":"Replan the obsolete pull request."}),
+            false,
+            false,
+        ),
+        (
+            comment(&format!(
+                "{banner}\n\nReview the failed check before deciding whether to retry."
+            )),
+            true,
+            true,
+        ),
+        (
+            comment("Advisory recommendation without a head."),
+            true,
+            false,
+        ),
+        (
+            comment(&format!(
+                "{}\n\nRetry.",
+                banner.replace(&head, &"b".repeat(40))
+            )),
+            true,
+            false,
+        ),
+        (comment(&grant), true, false),
+        (comment(&format!("{banner}\n\n{grant}")), true, false),
+    ] {
+        fs::write(
+            dir.path().join("proposals/outputs.jsonl"),
+            format!("{proposal}\n"),
+        )
+        .unwrap();
+        let check_proposal = |policy: &[u8]| {
+            fs::write(dir.path().join("policy.json"), policy).unwrap();
+            let collected = cli(&[
+                "collect",
+                "--policy",
+                "policy.json",
+                "--outputs",
+                "proposals",
+                "--collected",
+                "collected.json",
+            ]);
+            assert!(matches!(collected.status.code(), Some(0 | 1)));
+            let collected: Value =
+                serde_json::from_slice(&fs::read(dir.path().join("collected.json")).unwrap())
+                    .unwrap();
+            if collected["errors"] != json!([]) {
+                return Err(collected.to_string());
+            }
+            let result = cli(&[
+                "check",
+                "--policy",
+                "policy.json",
+                "--outputs",
+                "proposals",
+                "--collected",
+                "collected.json",
+                "--report",
+                "report.json",
+                "--run-id",
+                "101",
+                "--comment-repo",
+                "example/repo",
+                "--comment-target",
+                "7",
+            ]);
+            if !result.status.success() {
+                assert_eq!(result.status.code(), Some(1), "{result:?}");
+                return Err(String::from_utf8_lossy(&result.stdout).into_owned());
+            }
+            Ok(
+                serde_json::from_slice::<Value>(&fs::read(dir.path().join("report.json")).unwrap())
+                    .unwrap(),
+            )
+        };
+        if !accepted {
+            // A malformed mutation would fail either policy and prove nothing.
+            let report = check_proposal(&widened_issue_policy).unwrap();
+            assert_eq!(report["items"].as_array().unwrap().len(), 1);
+            assert_eq!(report["items"][0]["type"], proposal["type"]);
+        }
+        let report = check_proposal(&advisory_policy);
+        assert_eq!(report.is_ok(), accepted, "{proposal}: {report:?}");
+        let checked = if let Ok(report) = report {
+            // Same accepted items that check.yml puts in agent_output.json before upload.
+            assert_eq!(report["items"].as_array().unwrap().len(), 1);
+            assert_eq!(report["items"][0]["type"], "add_comment");
+            fs::write(
+                dir.path().join("advisory/agent_output.json"),
+                json!({"items": report["items"], "errors": []}).to_string(),
+            )
+            .unwrap();
+            let result = Command::new("node")
+                .args([
+                    "-e",
+                    "new Function('core', process.argv[1])({setOutput: (k, v) => console.log(v)})",
+                    jobs["advisory"]["steps"][1]["with"]["script"]
+                        .as_str()
+                        .unwrap(),
+                ])
+                .env("BANNER", &banner)
+                .env("ARTIFACT_ID", "123")
+                .env("RUNNER_TEMP", dir.path())
+                .output()
+                .unwrap();
+            assert_eq!(result.status.success(), advisory, "{proposal}: {result:?}");
+            if advisory {
+                assert_eq!(result.stdout, b"123\n");
+                assert!(
+                    !report["items"][0]["body"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with(fence)
+                );
+            }
+            json!({"result": "success", "outputs": {"artifact-id": "123"}})
+        } else {
+            json!({"result": "failure", "outputs": {}})
+        };
+        for (key, value) in [
+            ("needs.check.result", checked["result"].as_str().unwrap()),
+            (
+                "needs.check.outputs.artifact-id",
+                checked["outputs"]["artifact-id"].as_str().unwrap_or(""),
+            ),
+            (
+                "needs.advisory.result",
+                if advisory { "success" } else { "failure" },
+            ),
+            (
+                "needs.advisory.outputs.artifact-id",
+                if advisory { "123" } else { "" },
+            ),
+        ] {
+            context.insert(key, Yaml::String(value.into()));
+        }
+        context.insert("needs.check-json", Yaml::String(checked.to_string()));
+        for attempt in [1, 2] {
+            // An apply-only retry gets the same check outcome and immutable upload.
+            context.insert("github.run_attempt", Yaml::Integer(attempt));
+            assert!(truthy(&workflow_value(&jobs["apply"]["if"], &context)));
+            let routed = workflow_value(&check_input, &context);
+            context.insert("inputs.check", routed);
+            for exit in ["0", "124"] {
+                context.insert(
+                    "inputs.agent",
+                    Yaml::String(json!({"outputs": {"exit": exit}}).to_string()),
+                );
+                assert_eq!(
+                    truthy(&workflow_value(&apply["jobs"]["apply"]["if"], &context)),
+                    advisory && exit == "0"
+                );
+                assert!(truthy(&workflow_value(
+                    &apply["jobs"]["conclude"]["if"],
+                    &context
+                )));
+            }
+        }
+        if advisory {
+            // A retry cannot inherit approval for a different upload.
+            for artifact_id in ["", "456"] {
+                context.insert(
+                    "needs.advisory.outputs.artifact-id",
+                    Yaml::String(artifact_id.into()),
+                );
+                let routed: Value =
+                    serde_json::from_str(&string(&workflow_value(&check_input, &context))).unwrap();
+                assert_eq!(routed["result"], "failure");
+            }
         }
     }
 }
@@ -398,6 +1043,10 @@ fn research_artifact_only_never_applies_with_or_without_a_pat() {
             for pat in ["", "fixture-pat"] {
                 let mut context = BTreeMap::from([
                     ("inputs.kind", Yaml::String(kind.into())),
+                    (
+                        "needs.target.outputs.item-kind",
+                        Yaml::String("issue".into()),
+                    ),
                     ("needs.policy.result", Yaml::String("success".into())),
                     ("inputs.apply-environment", Yaml::String("apply".into())),
                     ("secrets.SAFE_OUTPUTS_PAT", Yaml::String(pat.into())),
@@ -503,6 +1152,13 @@ fn ordinary_review_submit_fails_closed_and_never_enters_pat_apply() {
             assert!(!evaluate(condition, &changed), "{key}={value}");
         }
     }
+    // A draft classifier never publishes: its verdict would be a native
+    // approving review.
+    for (mode, want) in [(false, true), (true, false)] {
+        let mut changed = context.clone();
+        changed.insert("inputs.review-draft-classifier", Yaml::Boolean(mode));
+        assert_eq!(evaluate(condition, &changed), want, "{mode}");
+    }
     let mut changed = context.clone();
     changed.insert("cancelled", Yaml::Boolean(true));
     assert!(!evaluate(condition, &changed));
@@ -531,7 +1187,7 @@ fn ordinary_review_submit_fails_closed_and_never_enters_pat_apply() {
 fn ordinary_review_privileged_dependencies_are_exclusive_literal_pins() {
     let workflow = yaml(&read(DISPATCH));
     for (job, action) in [("target", "admit"), ("target", "deployment")] {
-        let prefix = format!("jmarrero-forge/actions/{action}@");
+        let prefix = format!("cgwalters-forge/actions/{action}@");
         let steps: Vec<_> = workflow["jobs"][job]["steps"]
             .as_vec()
             .unwrap()
@@ -577,9 +1233,12 @@ fn ordinary_review_privileged_dependencies_are_exclusive_literal_pins() {
                 .unwrap()
                 .strip_prefix(&prefix)
                 .unwrap();
-            // Unlike upstream's, ours pins every kind (see the wrapper).
-            assert_eq!(reference.len(), 40, "{kind}");
-            assert!(reference.bytes().all(|b| b.is_ascii_hexdigit()));
+            if kind == "review" {
+                assert_eq!(reference.len(), 40);
+                assert!(reference.bytes().all(|b| b.is_ascii_hexdigit()));
+            } else {
+                assert_eq!(reference, "main");
+            }
         }
     }
     // The tailnet join is privileged for every kind: one pinned step in
@@ -608,15 +1267,15 @@ fn ordinary_review_privileged_dependencies_are_exclusive_literal_pins() {
         let reference = joins[0]["uses"]
             .as_str()
             .unwrap()
-            .strip_prefix("jmarrero-forge/actions/tailscale@")
+            .strip_prefix("cgwalters-forge/actions/tailscale@")
             .unwrap();
         assert_eq!(reference.len(), 40, "{file}");
         assert!(reference.bytes().all(|b| b.is_ascii_hexdigit()), "{file}");
     }
 }
 
-// Until policy/check/submit support the structured classifier contract, an
-// ordinary verdict writer must not impersonate the consumer's reserved job.
+// Until a draft classifier has a non-approving writer, an ordinary verdict
+// writer must not impersonate the consumer's reserved job.
 #[test]
 fn draft_classifier_writer_name_is_not_claimed_by_ordinary_workflows() {
     let reserved = "agent-board-review-result-v1";
@@ -974,9 +1633,13 @@ fn agent_source(text: &str) {
             "The policy call's source repository",
             "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
             "./.agentic-job-source/prepare",
+            "The pull request's earlier reviews",
             "Admit the runner-user configuration",
+            "Admit shared-runner setup and session settings",
             "Check the tailnet key is this attempt's and unexpired",
+            "The policy's inference endpoint",
             "Join the tailnet",
+            "Bind the run to the joined inference endpoint",
             "Check inference proxy reachability",
             "The host's configuration",
             "Add last-resort Ubuntu mirrors",
@@ -1004,7 +1667,8 @@ fn agent_source(text: &str) {
     let order = [
         "name: Join the tailnet",
         "authkey: ${{ secrets.TAILNET_KEY }}",
-        "run: agentic-job secure-host inference .agentic-job/config.toml",
+        "name: Bind the run to the joined inference endpoint",
+        "run: agentic-job secure-host inference \"$CONFIG\"",
         "--string \"host.env.PATH=$RUNNER_TEMP/agentic-job-bin:",
         "uses: ./.agentic-job-source/secure-host",
         "run: python3 .agentic-job-source/workflow/runner-setup.py setup",
@@ -1064,7 +1728,8 @@ fn register_job(text: &str) {
         register["outputs"],
         yaml(
             "run-token: ${{ steps.register.outputs.run-token }}\ntailnet-key: ${{ steps.tailnet.outputs.key }}\n\
-             tailnet-key-attempt: ${{ github.run_attempt }}\ntailnet-key-minted-at: ${{ steps.minted.outputs.at }}"
+             tailnet-key-attempt: ${{ github.run_attempt }}\ntailnet-key-minted-at: ${{ steps.minted.outputs.at }}\n\
+             inference-address: ${{ steps.bind.outputs.address }}"
         )
     );
     let steps: Vec<_> = register["steps"]
@@ -1085,8 +1750,10 @@ fn register_job(text: &str) {
             "The policy call's source and uploads",
             "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
             "Refuse unsupported child agents before credentials",
+            "The policy's inference endpoint",
             "The key's mint time",
             "Join the tailnet and mint the agent job's key",
+            "Bind the run to the joined inference endpoint",
             "Register the run at the inference proxy",
         ]
     );
@@ -1097,7 +1764,8 @@ fn register_job(text: &str) {
             "[[ \"$BINARY\" =~ ^[1-9][0-9]*$ && \"$POLICY\" =~ ^[1-9][0-9]*$ ]] ||",
             "mint: 'true'",
             "artifact-ids: ${{ needs.policy.outputs.binary-artifact-id }},${{ needs.policy.outputs.policy-artifact-id }}",
-            "\"$JOB_DIR/agentic-job\" register --config \"$JOB_DIR/config.toml\" --output \"$GITHUB_OUTPUT\"",
+            "CONFIG: ${{ steps.bind.outputs.config }}",
+            "\"$JOB_DIR/agentic-job\" register --config \"$CONFIG\" --output \"$GITHUB_OUTPUT\"",
         ],
     );
 }
@@ -1152,13 +1820,9 @@ fn wrapper_release_and_order(text: &str) {
         if has_prose { 6 } else { 3 },
         "{file}"
     );
-    for (index, call) in calls.iter().enumerate() {
+    for call in calls {
         assert!(call.starts_with("cgwalters-forge/agentic-job/"), "{file}");
-        assert_eq!(
-            call.split_once('@').unwrap().1,
-            if index < 3 { PIN } else { PROSE_PIN },
-            "{file}"
-        );
+        assert_eq!(call.split_once('@').unwrap().1, PIN, "{file}");
     }
     let source = yaml(text);
     assert_eq!(
@@ -1201,7 +1865,6 @@ fn agent_inputs(text: &str) {
         agent,
         &[
             "install -D -m 0755 .agentic-job/agentic-job \"$RUNNER_TEMP/agentic-job-bin/agentic-job\"\n",
-            "agentic-job config --host --prepared --from .agentic-job/config.toml --string \"host.env.PATH=$RUNNER_TEMP/agentic-job-bin:/usr/local/bin:/usr/bin:/bin\" > \"$RUNNER_TEMP/agentic-job-host.toml\"\n",
             "config: ${{ runner.temp }}/agentic-job-host.toml",
             "AGENT_USER: runner\n",
             "run: python3 .agentic-job-source/workflow/runner-setup.py admit",
@@ -1255,6 +1918,39 @@ fn steering_receives_dispatch_item_through_policy_metadata_or_review_event() {
 #[test]
 fn runner_smoke_uses_same_policy_binary_and_host_sequence_as_wrappers() {
     smoke_source(&read(SMOKE));
+}
+
+#[test]
+fn setup_and_run_share_home_and_only_the_agent_path_includes_its_bin() {
+    for (file, name) in [(AGENT, "agent"), (SMOKE, "wrapper-runner")] {
+        let text = read(file);
+        let source = yaml(&text);
+        let runner = &source["jobs"][name];
+        let steps = runner["steps"].as_vec().unwrap();
+        let home = "${{ runner.temp }}/agent-home";
+        let setup = steps
+            .iter()
+            .find(|step| {
+                step["run"].as_str()
+                    == Some("python3 .agentic-job-source/workflow/runner-setup.py setup")
+            })
+            .unwrap();
+        assert_eq!(setup["env"]["AGENT_HOME"].as_str(), Some(home));
+        let run = steps.last().unwrap();
+        assert_eq!(run["with"]["runner-home"].as_str(), Some(home));
+        // The agent job's host configuration reads the configuration bound
+        // to its join.
+        let host_config = if name == "agent" {
+            HOST_CONFIG_COMMAND.replace(".agentic-job/config.toml", "\"$CONFIG\"")
+        } else {
+            HOST_CONFIG_COMMAND.to_owned()
+        };
+        includes(job(&text, name), &[&host_config]);
+        excludes(job(&text, name), &["GITHUB_PATH", "GITHUB_ENV"]);
+        for scope in [&source, runner].into_iter().chain(steps) {
+            assert!(scope["env"]["PATH"].is_badvalue(), "{file}: {scope:?}");
+        }
+    }
 }
 
 #[test]
@@ -1317,18 +2013,130 @@ fn wrappers_forward_the_configured_write_policy_to_the_host_action() {
     }
 }
 
+#[test]
+fn shared_runner_refuses_review_listener_or_setup_home_override_in_prepared_policy_config() {
+    let source = yaml(&read(AGENT));
+    let steps = source["jobs"]["agent"]["steps"].as_vec().unwrap();
+    let gate = steps
+        .iter()
+        .find(|step| {
+            step["name"].as_str() == Some("Admit shared-runner setup and session settings")
+        })
+        .unwrap();
+    assert!(gate["if"].is_badvalue());
+    assert_eq!(gate["shell"].as_str(), Some("python3 {0}"));
+    assert_eq!(
+        gate["env"]["AGENT_HOME"].as_str(),
+        Some("${{ runner.temp }}/agent-home")
+    );
+    assert_eq!(
+        gate["env"]["REVIEW"].as_str(),
+        Some("${{ fromJSON(inputs.policy).review }}")
+    );
+    assert_eq!(gate["env"]["LISTEN"].as_str(), Some("${{ inputs.listen }}"));
+    assert_eq!(
+        source["on"]["workflow_call"]["inputs"]["listen"]["default"].as_bool(),
+        Some(false)
+    );
+    // A configuration that listens though the caller did not pass `listen`
+    // (a `session: false` artifact-only or prose run) is refused, and an
+    // unknown kind of run is a review.
+    let script = gate["run"].as_str().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let job = temp.path().join(".agentic-job");
+    fs::create_dir(&job).unwrap();
+    let listen = "[session]\nlisten = true";
+    for (allowed, review) in [
+        ("false", "false"),
+        ("", "false"),
+        ("true", "true"),
+        ("true", ""),
+    ] {
+        fs::write(job.join("config.toml"), listen).unwrap();
+        let output = Command::new("python3")
+            .args(["-c", script])
+            .env("AGENT_HOME", "/trusted/agent-home")
+            .env("LISTEN", allowed)
+            .env("REVIEW", review)
+            .current_dir(temp.path())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{allowed:?}/{review:?}");
+        assert!(
+            stderr.contains("review, prose and research-artifact-only runs do not listen"),
+            "{stderr}"
+        );
+    }
+    for (text, refused) in [
+        ("[agent]\nname = 'opencode'", false),
+        ("[session]\nwatch-item = true", false),
+        ("[session]\nlisten = false", false),
+        (listen, false),
+        ("[session]\nlisten = true\nidle-minutes = 60", false),
+        ("session.listen = 'false'", true),
+        ("session.listen = 1", true),
+        ("[session", true),
+        ("[host.env]\nHOME = '/other'", false),
+        ("setup.script = 'setup.sh'", false),
+        (
+            "setup.script = 'setup.sh'\n[host.env]\nHOME = '/trusted/agent-home'",
+            false,
+        ),
+        (
+            "setup.script = 'setup.sh'\n[host.env]\nHOME = '/other'",
+            true,
+        ),
+        (
+            "setup.script = 'setup.sh'\n[sandbox.env]\nHOME = '/other'",
+            true,
+        ),
+    ] {
+        fs::write(job.join("config.toml"), text).unwrap();
+        let outputs = temp.path().join("outputs");
+        fs::write(&outputs, "").unwrap();
+        let output = Command::new("python3")
+            .args(["-c", script])
+            .env("AGENT_HOME", "/trusted/agent-home")
+            .env("REVIEW", "false")
+            .env("LISTEN", "true")
+            .env("GITHUB_OUTPUT", &outputs)
+            .current_dir(temp.path())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(!output.status.success(), refused, "{text}: {stderr}");
+        // The join keeps Tailscale state, for serve's certificate, only then.
+        if !refused {
+            let listening = text.contains("listen = true");
+            assert_eq!(
+                fs::read_to_string(&outputs).unwrap(),
+                format!("listen={listening}\n"),
+                "{text}"
+            );
+        }
+        if text.contains("listen =") && refused {
+            assert!(stderr.contains("[session] listen must be true or false"));
+        }
+        if text.contains("HOME") && refused {
+            assert!(stderr.contains("setup requires the shared runner home"));
+        }
+    }
+}
+
 fn smoke_source(text: &str) {
     let text = host_source(text, "wrapper-runner");
     includes(&text, &[&format!("policy.yml@{PIN}")]);
     let policy = job(&text, "wrapper-policy");
-    // A scripted dispatch: upstream's comment session, no model or broker.
+    // A scripted dispatch: its setup fixture installs the comment session,
+    // which only hands back if the agent can find the setup tool.
     includes(
         policy,
         &[
             "max-requests: '0'",
             "budget: '1'",
             "      agent: fake\n",
-            "      fake-profile: comment\n",
+            "      setup: workflow/wrapper-smoke-setup.sh\n",
             "      outputs: add_comment,noop\n",
             "      max-outputs: '1'\n",
             "      notify: none\n",
@@ -1336,7 +2144,12 @@ fn smoke_source(text: &str) {
     );
     excludes(
         policy,
-        &["inference-", "apply-environment", "setup:", "secrets"],
+        &[
+            "inference-",
+            "apply-environment",
+            "fake-profile:",
+            "secrets",
+        ],
     );
     assert_eq!(
         yaml(&text)["jobs"]["wrapper-policy"]["permissions"]["actions"].as_str(),
@@ -1352,7 +2165,7 @@ fn smoke_source(text: &str) {
         "run: python3 .agentic-job-source/workflow/runner-setup.py admit",
         "run: agentic-job secure-host inference .agentic-job/config.toml",
         "install -D -m 0755 .agentic-job/agentic-job \"$RUNNER_TEMP/agentic-job-bin/agentic-job\"\n",
-        "agentic-job config --host --prepared --from .agentic-job/config.toml --string \"host.env.PATH=$RUNNER_TEMP/agentic-job-bin:/usr/local/bin:/usr/bin:/bin\" > \"$RUNNER_TEMP/agentic-job-host.toml\"\n",
+        HOST_CONFIG_COMMAND,
         "run: sudo /usr/local/bin/agentic-job sandbox prepare --config \"$RUNNER_TEMP/agentic-job-host.toml\"",
         "uses: ./.agentic-job-source/secure-host",
         "run: python3 .agentic-job-source/workflow/runner-setup.py setup",
@@ -1360,6 +2173,8 @@ fn smoke_source(text: &str) {
         "if sudo -n true 2> /dev/null; then",
         "found=$(env -i PATH=\"$path\" sh -c 'command -v agentic-job')",
         "cmp \"$found\" .agentic-job/agentic-job ||",
+        "test \"$(env -i PATH=\"$path\" wrapper-setup-probe)\" = setup-tool",
+        "if command -v wrapper-setup-probe; then",
         "uses: ./.agentic-job-source/run",
         "runner-home: ${{ runner.temp }}/agent-home\n",
         "github-token: ''\n",
@@ -1369,7 +2184,14 @@ fn smoke_source(text: &str) {
         previous = Some(index);
         if step.starts_with("uses: ") || step.starts_with("run: ") || step.contains("$RUNNER_TEMP")
         {
-            assert!(agent.contains(step), "the agent job runs {step}");
+            // The agent job's reachability check and host configuration
+            // read the configuration bound to its join.
+            let step = if step.contains("secure-host inference") || step.contains("config --host") {
+                step.replace(".agentic-job/config.toml", "\"$CONFIG\"")
+            } else {
+                step.to_owned()
+            };
+            assert!(agent.contains(&step), "the agent job runs {step}");
         }
     }
     excludes(
@@ -1501,7 +2323,9 @@ fn review_bounds_scope_forge_tables_to_github() {
         assert!(bounds["trigger"].is_badvalue(), "{file}");
         assert_eq!(
             bounds["github"]["outputs"],
-            yaml(r#"{"add_comment":{"max":1},"noop":{"max":1}}"#),
+            yaml(
+                r#"{"add_comment":{"max":1},"noop":{"max":1},"create_pull_request_review_comment":{"max":10}}"#
+            ),
             "{file}"
         );
         assert!(
@@ -1512,6 +2336,39 @@ fn review_bounds_scope_forge_tables_to_github() {
             "{file}"
         );
     }
+}
+
+// Review history as upstream review.yml passes it: only the main review's
+// agent, only with REVIEW_HISTORY, written by the policy binary before
+// secure-host and anything of the agent's runs.
+#[test]
+fn review_history_is_opt_in_and_written_before_the_agent_runs() {
+    let review = read(REVIEW);
+    includes(
+        job(&review, "agent"),
+        &[
+            "review-history: ${{ vars.REVIEW_HISTORY == 'true' && format('{0}', github.event.pull_request.number || github.event.issue.number) || '' }}",
+        ],
+    );
+    excludes(job(&review, "prose-agent"), &["review-history"]);
+    let agent = read(AGENT);
+    let source = yaml(&agent);
+    let input = &source["on"]["workflow_call"]["inputs"]["review-history"];
+    assert_eq!(input["type"].as_str(), Some("string"));
+    assert_eq!(input["default"].as_str(), Some(""));
+    let order = [
+        "uses: ./.agentic-job-source/prepare",
+        "if: ${{ inputs.review-history != '' }}",
+        "PULL: ${{ inputs.review-history }}",
+        "agentic-job review history --output .agentic-job/review-history.json ||",
+        "uses: cgwalters-forge/actions/secure-host@",
+        "uses: ./.agentic-job-source/run",
+    ];
+    let positions: Vec<_> = order
+        .iter()
+        .map(|part| agent.find(part).unwrap_or_else(|| panic!("missing {part}")))
+        .collect();
+    assert!(positions.is_sorted(), "{order:?}");
 }
 
 #[test]
@@ -1682,7 +2539,7 @@ fn prose_is_separate_default_off_and_uses_exact_advisory_contract() {
             jobs[name]["uses"]
                 .as_str()
                 .unwrap()
-                .ends_with(PROSE_PIN.split_once(' ').unwrap().0)
+                .ends_with(PIN.split_once(' ').unwrap().0)
         );
         excludes(
             job(&text, name),
@@ -1746,7 +2603,6 @@ fn prose_runner_only_migration_keeps_oidc_and_writes_out_of_agent_job() {
             // The agent's `agentic-job handback` must find the policy
             // binary, not the older one secure-host's image installs.
             "install -D -m 0755 .agentic-job/agentic-job \"$RUNNER_TEMP/agentic-job-bin/agentic-job\"\n",
-            "agentic-job config --host --prepared --from .agentic-job/config.toml --string \"host.env.PATH=$RUNNER_TEMP/agentic-job-bin:/usr/local/bin:/usr/bin:/bin\" > \"$RUNNER_TEMP/agentic-job-host.toml\"\n",
         ],
     );
     let source = yaml(&shared);
@@ -1899,7 +2755,15 @@ fn disabled_legacy_callers_need_no_prose_files_and_detection_is_not_bypassed() {
     );
     // No override reaches upstream check: its normal required validation stays.
     let with = workflow["jobs"]["prose-check"]["with"].as_hash().unwrap();
-    assert_eq!(with.len(), 3);
+    assert_eq!(
+        with.keys().filter_map(Yaml::as_str).collect::<Vec<_>>(),
+        [
+            "policy",
+            "safe-outputs-artifact-id",
+            "safe-outputs-artifact-digest",
+            "agent-exit",
+        ]
+    );
     assert_eq!(
         steps.last().unwrap()["env"]["DETECT_MODEL"].as_str(),
         Some("${{ vars.AGENTIC_JOB_DETECT_MODEL }}")
