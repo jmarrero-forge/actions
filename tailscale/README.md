@@ -54,12 +54,21 @@ A nonempty input overrides the organization's setting.
 | `audience` | Audience of the OIDC federated identity (default: from the client ID) |
 | `tags` | Comma-separated tags for the node |
 | `proxy` | Inference proxy URL |
+| `resolve-proxy` | `true` to resolve the job-local `proxy-address` after joining |
 | `hostname` | Node name (default: from the runner name) |
 | `args` | Additional arguments to `tailscale up` |
 | `check` | `true` to also check the login and the proxy, see below |
 
-The `proxy` output is the inference proxy URL, for the caller to pass
-on.
+The `proxy` output is the unchanged inference proxy URL. With
+`resolve-proxy: 'true'`, `steps.tailnet.outputs.proxy-address` supplies a
+job-local IPv4 address without using runner DNS. An IPv4 literal needs no
+lookup. For a `.ts.net` name, the action reads local peer status after
+locking down LocalAPI, matches the full peer DNS name ignoring one trailing
+dot, and takes its first IPv4 address. A missing, ambiguous, or malformed
+match fails the step. When resolution is not requested, or the proxy is
+empty, an IPv6 literal, or a non-tailnet hostname, the output is empty.
+Keep the original URL for HTTPS so that the hostname remains available for
+TLS verification.
 
 ## A job without an identity token
 
@@ -165,14 +174,10 @@ still skips. Other systems get nothing extra.
 `action-scripts/` contains the Rust replacements for settings and the optional
 identity/proxy check. The action still uses the existing scripts until the
 first release binary has been published and its SHA-256 pinned in this
-repository. The Rust setup reads this action's `tailnets.json` at runtime;
-deployment addresses are not compiled into the executable. Its network check
-has a 30-second timeout per request and a 1 MiB limit on identity JSON bodies.
-
-Delivery will use a release binary verified against a checked-in SHA-256,
-not a checksum fetched alongside the download. This prevents replacement of
-a release asset from changing code run by jobs. A host binary avoids a
-container runtime and host bind mounts for the privileged share operation,
-and does not require a Rust toolchain on callers. Publication, Linux
-architecture support, download verification and action cutover remain to be
-completed; no caller inputs or outputs change.
+repository; how the binary is packaged, pinned and installed, and what is
+left before the cutover, is in
+[action-scripts/README.md](../action-scripts/README.md). The Rust setup
+reads this action's `tailnets.json` at runtime; deployment addresses are not
+compiled into the executable. Its network check has a 30-second timeout per
+request and a 1 MiB limit on identity JSON bodies. The Rust migration does
+not change caller inputs or outputs.

@@ -151,7 +151,7 @@ test('fresh-run bound check accepts noop and at most three exact schema rewrites
   assert.throws(() => check(a, { advisory: { head: 'b'.repeat(40) } }), /SHA/);
 });
 
-// Optional release-backed test: use the verified v0.6.15 binary matching the
+// Optional release-backed test: use the verified binary matching the
 // workflow/source pin. No inference or forge writes are performed.
 test('pinned policy/collect/check API enforces the independent advisory contract',
   { skip: !process.env.AGENTIC_JOB_PROSE_BINARY }, () => {
@@ -159,7 +159,7 @@ test('pinned policy/collect/check API enforces the independent advisory contract
     const temp = mkdtempSync(join(tmpdir(), 'prose-release-'));
     try {
       const run = args => spawnSync(binary, args, { cwd: temp, encoding: 'utf8' });
-      assert.match(run(['--version']).stdout, /0\.6\.15/);
+      assert.equal(run(['--version']).stdout.trim(), 'agentic-job 0.6.23');
       writeFileSync(join(temp, 'allow.toml'), `hosts = ["github.com"]\nrepos = ["owner/repo"]\nbases = ["main"]\nmax_outputs = 1\nmax_patch_bytes = 1024\nmax_patch_files = 1\n[github.outputs]\nadd_comment = { max = 1 }\nnoop = { max = 1 }\n`);
       const args = ['policy', '--allow', 'allow.toml', '--repo', 'owner/repo', '--clone-url', 'https://github.com/owner/repo',
         '--base', 'main', '--kind', 'analysis', '--outputs', 'add_comment,noop', '--max-outputs', '1',

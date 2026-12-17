@@ -53,23 +53,27 @@ on:
   workflow_call:
     inputs:
       kind:
-        description: "Fixed profile: implement, triage, research, session, review or fix (review and fix take a pull request number; session is a comment-only analysis run, not the refused session input)"
+        description: "Fixed profile: implement, triage, research, session (comment-only analysis), review or fix"
         type: string
         required: true
       repo:
         description: Public target repository, OWNER/NAME, allowed by the bounds
         type: string
         required: true
+      base:
+        description: "Implement only: optional dispatch/ base branch allowed by the bounds; empty uses main"
+        type: string
+        default: ""
       item:
-        description: Positive issue number in item-repo or the target repository (a pull request's for review and fix)
+        description: "Positive issue number, or pull request number for review, fix and opted-in triage. Review and fix require a pull request"
         type: string
         required: true
       item-repo:
-        description: "Public issue repository, OWNER/NAME, within the caller's bounds; empty uses repo. Not for review or fix"
+        description: "Public issue repository, OWNER/NAME, within the caller's bounds; empty uses repo. Not for review or fix; for PR triage must match repo if set"
         type: string
         default: ""
       head:
-        description: "For review: required exact 40-hex expected PR head, as sent by agent-board"
+        description: "For review and PR triage: required exact 40-hex expected PR head from the caller"
         type: string
         default: ""
       pool:
@@ -88,6 +92,13 @@ on:
         description: The caller's bounds file for fix, naming the repositories whose pull request branches may be pushed to
         type: string
         default: .github/agentic-job/fix.toml
+      # Policy refuses a requested type the bounds lack, and any comment on
+      # a pull request the bounds admit only through `own_author`, so a fix
+      # asks for one only where the caller knows its bounds grant it.
+      fix-comment:
+        description: "Fix only: also request add_comment, which fix-allow must grant for the pull request's repository (not through own_author alone)"
+        type: boolean
+        default: false
       config:
         description: "The caller's runner configuration file; empty: the variable AGENT_CONFIG, else .github/agentic-job/hosted.toml. .agentic-job-source/.github/agentic-job/hosted.toml is agentic-job's own at the commit policy ran"
         type: string
@@ -106,11 +117,16 @@ on:
         description: "Research only: return checked original hand-back identity without applying any proposal; no status comment"
         type: boolean
         default: false
-      # Stops an ordinary triage from closing pull requests or filing issues:
-      # only a caller that routes a run to a bounds file granting those
-      # outputs (such as PR recovery's) gets them (README, "Session limitations").
+      # Only an opted-in caller can broaden issue triage or dispatch PR triage.
       triage-outputs-from-allow:
-        description: "Triage only: the output types are those the allow file's [github.outputs] grants, not add_comment, noop, missing_tool and missing_data"
+        description: "Triage only: use the allow file's output types for issues, and admit advisory triage of a pull request in repo"
+        type: boolean
+        default: false
+      # Stop agent prose or an ordinary review being passed off as a checked
+      # draft classification. Write it as a literal in a base-owned caller
+      # used only for classification, never from a dispatch input.
+      review-draft-classifier:
+        description: "Review only: review an exact-head draft, and only a draft, as agentic-job's checked draft classifier; its result is not published"
         type: boolean
         default: false
       # Deployment settings, for a caller that must differ; see the header.
@@ -130,16 +146,16 @@ on:
         description: "The most inference requests the run may make, 1 to 1000"
         type: string
         default: "400"
-      # Refused, and kept only so that a caller passing them fails with
-      # this file's message rather than GitHub's: the pinned upstream
-      # does not support a listener as the runner user. Unrelated to
-      # `kind: session`, a repository-triage run that listens for nothing.
+      # A listening run (agentic-job's specs/session.md), off by default and
+      # never for review or artifact-only research. Separate from `kind:
+      # session`, the repository-triage profile. Who may attach is the
+      # caller configuration's `[session]` table, which can also set listen.
       session:
-        description: "Refused until the pinned agentic-job supports session listeners as the runner user"
+        description: "After the task's turn, wait for the operator's prompts over the tailnet; not for review or research-artifact-only"
         type: boolean
         default: false
       idle-minutes:
-        description: "Refused unless empty, as session is"
+        description: "With session: minutes to wait for the next prompt, 1 to 60; empty for agentic-job's default of 10"
         type: string
         default: ""
       runner:
@@ -230,9 +246,12 @@ jobs:
       inference-audience: ${{ steps.target.outputs.inference-audience }}
       agent-config-repo: ${{ steps.target.outputs.agent-config-repo }}
       agent-config-path: ${{ steps.target.outputs.agent-config-path }}
-      review-base: ${{ steps.target.outputs.review-base }}
+      base: ${{ steps.target.outputs.base }}
       review-config: ${{ steps.target.outputs.review-config }}
       review-allow: ${{ steps.target.outputs.review-allow }}
+      item-kind: ${{ steps.target.outputs.item-kind }}
+      advisory-banner: ${{ steps.target.outputs.advisory-banner }}
+      fix-comment-banner: ${{ steps.target.outputs.fix-comment-banner }}
     steps:
       # Any public repository can call this file, and its register job
       # gets identity tokens with this file's `job_workflow_ref`, which the
@@ -242,19 +261,19 @@ jobs:
       # too: jmarrero's broker admits this file at the commit its caller
       # pins, and main must not change what an admitted job runs behind
       # that admission.
-      - uses: jmarrero-forge/actions/admit@a7920986be9954fecc02147f8293a86c3d50db39 # from main
+      - uses: jmarrero-forge/actions/admit@b8377aa3f7b779fc2c55ed7c9128732229dc8e54 # from main
         if: ${{ inputs.kind != 'review' }}
       # Moving main must not replace privileged code behind a reviewed pin.
-      - uses: jmarrero-forge/actions/admit@a7920986be9954fecc02147f8293a86c3d50db39 # from main
+      - uses: jmarrero-forge/actions/admit@b8377aa3f7b779fc2c55ed7c9128732229dc8e54 # from main
         if: ${{ inputs.kind == 'review' }}
       # The model and configuration repository defaults below, from
       # deployment/deployment.json, so that a second deployment's copy sets
       # them there rather than in this file (its copy repoints these
       # `uses:` lines at itself too, which GitHub requires be literal).
-      - uses: jmarrero-forge/actions/deployment@a7920986be9954fecc02147f8293a86c3d50db39 # from main
+      - uses: jmarrero-forge/actions/deployment@b8377aa3f7b779fc2c55ed7c9128732229dc8e54 # from main
         id: deployment
         if: ${{ inputs.kind != 'review' }}
-      - uses: jmarrero-forge/actions/deployment@a7920986be9954fecc02147f8293a86c3d50db39 # from main
+      - uses: jmarrero-forge/actions/deployment@b8377aa3f7b779fc2c55ed7c9128732229dc8e54 # from main
         id: review-deployment
         if: ${{ inputs.kind == 'review' }}
       # Trusted pinned code only; no target checkout and no write token.
@@ -265,8 +284,11 @@ jobs:
           ITEM_REPO: ${{ inputs.item-repo }}
           TARGET_ITEM: ${{ inputs.item }}
           PROFILE: ${{ inputs.kind }}
+          BASE: ${{ inputs.base }}
           RESEARCH_ARTIFACT_ONLY: ${{ inputs.research-artifact-only }}
           TRIAGE_OUTPUTS_FROM_ALLOW: ${{ inputs.triage-outputs-from-allow }}
+          REVIEW_DRAFT_CLASSIFIER: ${{ inputs.review-draft-classifier }}
+          FIX_COMMENT: ${{ inputs.fix-comment }}
           EXPECTED_HEAD: ${{ inputs.head }}
           REVIEW_POOL: ${{ inputs.pool }}
           REVIEW_POOLS: ${{ vars.REVIEW_POOLS }}
@@ -317,12 +339,26 @@ jobs:
             if (!['implement', 'triage', 'research', 'session', 'review', 'fix'].includes(profile)) {
               throw new Error('Unknown dispatch profile');
             }
+            // Prevent a stack request from selecting a release branch or
+            // replacing the base derived from a reviewed or fixed PR.
+            const base = process.env.BASE;
+            if (base && profile !== 'implement') throw new Error('base requires kind implement');
+            if (base && !base.startsWith('dispatch/')) throw new Error('base must start with dispatch/');
             const artifactOnly = process.env.RESEARCH_ARTIFACT_ONLY === 'true';
             if (artifactOnly && profile !== 'research') {
               throw new Error('research-artifact-only requires kind research');
             }
-            if (process.env.TRIAGE_OUTPUTS_FROM_ALLOW === 'true' && profile !== 'triage') {
+            const triageOutputsFromAllow = process.env.TRIAGE_OUTPUTS_FROM_ALLOW === 'true';
+            if (triageOutputsFromAllow && profile !== 'triage') {
               throw new Error('triage-outputs-from-allow requires kind triage');
+            }
+            const classifier = process.env.REVIEW_DRAFT_CLASSIFIER === 'true';
+            if (classifier && profile !== 'review') {
+              throw new Error('review-draft-classifier requires kind review');
+            }
+            const fixComment = process.env.FIX_COMMENT === 'true';
+            if (fixComment && profile !== 'fix') {
+              throw new Error('fix-comment requires kind fix');
             }
             const itemRepo = process.env.ITEM_REPO || process.env.TARGET_REPO;
             // Prevent item text from another repository being attributed to
@@ -330,10 +366,16 @@ jobs:
             if (process.env.ITEM_REPO && ['review', 'fix'].includes(profile)) {
               throw new Error('item-repo is not for review or fix');
             }
-            // The pinned upstream refuses session.listen in runner admission
-            // and run. Reject here, before registration mints credentials.
-            if (process.env.SESSION === 'true' || process.env.IDLE_MINUTES !== '') {
-              throw new Error('session and idle-minutes are refused: the pinned agentic-job does not support session listeners as the runner user');
+            // Whoever attaches can take the agent job's token, read-only by
+            // agentic-job's job contract; every write stays in apply.
+            const session = process.env.SESSION === 'true';
+            const idle = process.env.IDLE_MINUTES;
+            if (session && (profile === 'review' || artifactOnly)) {
+              throw new Error('session is not for review or research-artifact-only');
+            }
+            if (idle !== '' && !session) throw new Error('idle-minutes requires session');
+            if (idle !== '' && (!/^[1-9][0-9]?$/.test(idle) || Number(idle) > 60)) {
+              throw new Error('idle-minutes must be an integer from 1 to 60');
             }
             // What needed the sandbox user, refused before anything is
             // provisioned: the runner is the only agent user since
@@ -367,9 +409,11 @@ jobs:
                 throw new Error('Review pool config must be a base-owned relative TOML path');
               }
               const { data: pull } = await github.rest.pulls.get({ ...context.repo, pull_number: Number(item) });
-              if (pull.number !== Number(item) || pull.state !== 'open' || pull.draft !== false ||
+              // The classifier reviews only drafts, an ordinary review never.
+              if (pull.number !== Number(item) || pull.state !== 'open' || pull.draft !== classifier ||
                   pull.base?.repo?.full_name !== repo || pull.base.ref !== caller.default_branch || pull.head?.sha !== head) {
-                throw new Error('Review PR is closed, draft, on the wrong base or has moved head');
+                throw new Error(classifier ? 'Draft classifier PR is closed, not a draft, on the wrong base or has moved head'
+                  : 'Review PR is closed, draft, on the wrong base or has moved head');
               }
               // Dispatch has no event admission upstream. Read only the fixed
               // base policy, never a path chosen by dispatch or a head file.
@@ -435,7 +479,7 @@ jobs:
                 if (!command.scope || !admitted || !command.has(command.trigger.events, 'issue_comment') || !command.has(command.trigger.commands, '/review')) throw new Error('Review author or command is not admitted');
                 allow = 'workflow/review-command.toml';
               }
-              core.setOutput('review-base', caller.default_branch);
+              core.setOutput('base', caller.default_branch);
               core.setOutput('review-config', config);
               core.setOutput('review-allow', allow);
               core.setOutput('agent', selected.agent);
@@ -451,6 +495,7 @@ jobs:
               core.setOutput('agent-config-path', '');
               return;
             }
+            core.setOutput('base', base || 'main');
             const agent = process.env.AGENT;
             // The scripted agent needs no tailnet or broker, which the
             // register and agent jobs here always join and use.
@@ -518,10 +563,36 @@ jobs:
             core.setOutput('agent-config-path', configured ? process.env.AGENT_CONFIG_PATH : '');
             const [owner, name] = itemRepo.split('/');
             const { data } = await github.rest.issues.get({ owner, repo: name, issue_number: Number(item) });
-            const onPull = ['review', 'fix'].includes(profile);
-            if (onPull !== Boolean(data.pull_request) || data.number !== Number(item)) {
-              throw new Error(onPull ? `${profile} requires a pull request` : 'This profile requires an issue, not a pull request');
+            if (data.number !== Number(item)) throw new Error('Returned item number does not match the requested item');
+            const prTriage = triageOutputsFromAllow && Boolean(data.pull_request);
+            let advisoryBanner;
+            if (triageOutputsFromAllow && process.env.EXPECTED_HEAD && !prTriage) {
+              throw new Error('Triage with an expected head requires a pull request');
             }
+            if (data.pull_request) {
+              if (profile !== 'fix' && !triageOutputsFromAllow) {
+                throw new Error('This profile requires an issue, not a pull request');
+              }
+              if (prTriage) {
+                if (itemRepo.toLowerCase() !== repo.toLowerCase()) {
+                  throw new Error('PR triage requires the pull request to be in repo, not a foreign item-repo');
+                }
+                const head = process.env.EXPECTED_HEAD;
+                if (!/^[0-9a-f]{40}$/.test(head ?? '')) throw new Error('PR triage requires an exact expected head');
+                const { data: pull } = await github.rest.pulls.get({ owner, repo: name, pull_number: Number(item) });
+                // Policy checks main for triage; never substitute it for a
+                // different live base when admitting a pull request.
+                if (pull.number !== Number(item) || pull.state !== 'open' || pull.head.sha !== head ||
+                    pull.base.ref !== 'main' || pull.base.repo.full_name.toLowerCase() !== repo.toLowerCase()) {
+                  throw new Error('PR triage refused: pull request is not open on the expected head and base');
+                }
+                advisoryBanner = `Advisory recommendation for PR head ${head}.`;
+                core.setOutput('advisory-banner', advisoryBanner);
+              }
+            } else if (profile === 'fix') {
+              throw new Error('fix requires a pull request');
+            }
+            core.setOutput('item-kind', data.pull_request ? 'pull-request' : 'issue');
             // As agentic-job's dispatch: the implement procedure is a skill
             // the run installs, so the task only names it. Fix has no
             // procedure of its own but writes commits too, so it gets the
@@ -529,13 +600,18 @@ jobs:
             // refuses skills for vibe and fake.
             const skills = process.env.SKILLS === 'true' && ['implement', 'fix'].includes(profile) && ['claude', 'opencode'].includes(agent);
             core.setOutput('skills', String(skills));
+            const fixCommentBanner = fixComment ? 'Fix run report:' : '';
+            if (fixCommentBanner) core.setOutput('fix-comment-banner', fixCommentBanner);
             const instructions = profile === 'review'
               ? 'Review the pinned head supplied by the runner. Return one add_comment with VERDICT: APPROVE, CHANGES or REJECT on its first line and REASON: on its second line (at most 200 characters), or noop. A verdict is not merge authority.'
               : profile === 'fix'
               ? "Fix works in a checkout of the pull request's branch at its pinned head; the change is pushed to that branch as one commit, or as the whole series again when the brief offers a replacement. Use noop, missing_tool or missing_data when needed."
+                + (fixCommentBanner ? ` Start each add_comment body with the exact line "${fixCommentBanner}" followed by a blank line.` : '')
               : skills
               ? 'Use the implement skill. Implement proposes one draft pull request. Use noop, missing_tool or missing_data when needed.'
-              : process.env.TRIAGE_OUTPUTS_FROM_ALLOW === 'true'
+              : prTriage
+              ? `PR triage is advisory. Leave the tree clean. Read commits and checks at ${process.env.EXPECTED_HEAD}, not at the live PR head. If you cannot establish the evidence at that SHA, return missing_data instead of a recommendation. Start each recommendation comment with this exact line: "${advisoryBanner}" Follow it with human-readable advice, not a machine disposition. Do not close the pull request or file a replacement issue.`
+              : triageOutputsFromAllow
               ? 'Triage leaves the tree clean and returns at most three of the outputs its bounds allow.'
               : 'Implement proposes one draft pull request. Triage, research and session leave the tree clean and return one add_comment. Use noop, missing_tool or missing_data when needed.';
             const text = JSON.stringify({ repository: itemRepo, number: data.number, title: data.title, body: data.body, author: data.user.login, association: data.author_association })
@@ -558,7 +634,7 @@ jobs:
   # on no event here.
   policy:
     needs: target
-    uses: cgwalters-forge/agentic-job/.github/workflows/policy.yml@740ff7ff4dcef59dcb0619eb14d0e357c3193f62 # v0.6.15
+    uses: cgwalters-forge/agentic-job/.github/workflows/policy.yml@597ef5d517f7141584dad949e29ca3b35b82b212 # v0.6.24
     # The write scopes are for the notify job alone, which posts the one
     # status comment; the policy job itself downscopes to read. The apply
     # token lets notify post it on an item of another repository, which the
@@ -575,10 +651,13 @@ jobs:
       repo: ${{ inputs.repo }}
       item-repo: ${{ inputs.item-repo }}
       task-artifact: ${{ inputs.kind != 'review' && format('dispatch-{0}-task', inputs.kind) || '' }}
-      base: ${{ inputs.kind == 'review' && needs.target.outputs.review-base || 'main' }}
+      base: ${{ needs.target.outputs.base }}
       kind: ${{ (inputs.kind == 'implement' || inputs.kind == 'fix') && 'branch' || 'analysis' }}
-      # The target job refused triage-outputs-from-allow for any other kind.
-      outputs: ${{ inputs.kind == 'review' && 'add_comment,noop' || (inputs.kind == 'implement' && 'create_pull_request,noop,missing_tool,missing_data' || (inputs.kind == 'fix' && 'push_to_pull_request_branch,noop,missing_tool,missing_data' || (inputs.kind == 'triage' && inputs.triage-outputs-from-allow && 'all' || 'add_comment,noop,missing_tool,missing_data'))) }}
+      # Keep PR triage advisory at check, not behind a live-read preflight:
+      # GitHub cannot close only at an expected head/base, and apply's retry
+      # path can also close by number. Do not file a replacement without the
+      # corresponding disposition either. Only a confirmed issue gets all.
+      outputs: ${{ inputs.kind == 'review' && 'add_comment,noop' || (inputs.kind == 'implement' && 'create_pull_request,noop,missing_tool,missing_data' || (inputs.kind == 'fix' && (inputs.fix-comment && 'push_to_pull_request_branch,add_comment,noop,missing_tool,missing_data' || 'push_to_pull_request_branch,noop,missing_tool,missing_data') || (inputs.kind == 'triage' && inputs.triage-outputs-from-allow && needs.target.outputs.item-kind == 'issue' && 'all' || 'add_comment,noop,missing_tool,missing_data'))) }}
       max-outputs: ${{ inputs.kind == 'review' && '1' || '3' }}
       # A fix has bounds of its own: pushing to a pull request's branch is
       # allowed for the repositories fix.toml names and no other. Since
@@ -599,6 +678,12 @@ jobs:
       review: ${{ inputs.kind == 'review' }}
       review-item: ${{ inputs.kind == 'review' && inputs.item || '' }}
       review-head: ${{ inputs.kind == 'review' && inputs.head || '' }}
+      # Policy admits the draft at review-head and keeps its snapshot, which
+      # check holds the result to; the target job refused it for any other kind.
+      review-draft-classifier: ${{ inputs.kind == 'review' && inputs.review-draft-classifier }}
+      # Tracker's workflow/review.md at this commit, then the caller's. A
+      # classifier takes the caller's alone, as policy requires.
+      review-shared-task: ${{ inputs.kind == 'review' && !inputs.review-draft-classifier && 'cgwalters-forge/tracker@b56f9b0bf873ef671411aed3a0ae94a9178b1a2d' || '' }}
       review-task: workflow/review.md
       # The pull request a fix pushes to: policy reads its branch and head.
       push-item: ${{ inputs.kind == 'fix' && inputs.item || '' }}
@@ -615,10 +700,15 @@ jobs:
       issue: ${{ inputs.item }}
       apply-environment: ${{ inputs.kind != 'review' && !inputs.research-artifact-only && (inputs.apply-environment || vars.APPLY_ENVIRONMENT) || '' }}
       budget: ${{ inputs.kind == 'review' && '500' || inputs.budget }}
-      timeout: '75'
+      # Match cgwalters-agent.yml's non-prose job limit. Policy gives the
+      # agent half that time by default (agentic-job#5174).
+      job-timeout-minutes: 360
+      # Checked in the target job; a review never listens.
+      session: ${{ inputs.kind != 'review' && inputs.session }}
+      idle-minutes: ${{ inputs.kind != 'review' && inputs.idle-minutes || '' }}
       # Keep the finished work of a run that stops on its budget, except for
-      # a fix or a review, whose partial result is not worth applying.
-      apply-partial: ${{ !inputs.research-artifact-only && (inputs.kind == 'implement' || inputs.kind == 'research' || inputs.kind == 'triage' || inputs.kind == 'session') }}
+      # fix, a review or PR triage, whose partial result is not worth applying.
+      apply-partial: ${{ !inputs.research-artifact-only && (inputs.kind == 'implement' || inputs.kind == 'research' || (inputs.kind == 'triage' && needs.target.outputs.item-kind == 'issue') || inputs.kind == 'session') }}
       # One status comment, edited as the run goes, on the item in the
       # item repository (repo by default); a review stays silent, as in agentic-job's
       # dispatch.
@@ -650,6 +740,7 @@ jobs:
       # For the agent job's check of the key (cgwalters-agent.yml).
       tailnet-key-attempt: ${{ github.run_attempt }}
       tailnet-key-minted-at: ${{ steps.minted.outputs.at }}
+      inference-address: ${{ steps.bind.outputs.address }}
     steps:
       # The binary and configuration this job runs are the policy call's
       # uploads of this run, from the repository the wrappers' policy
@@ -693,6 +784,69 @@ jobs:
               sys.exit('register preflight: missing, malformed or oversized policy configuration; rerun policy to produce a valid config.toml')
           if 'child-agent' in config:
               sys.exit('register preflight: [child-agent] / acp-experiment is unsupported under the pinned runner-only implementation; remove [child-agent] from the caller configuration or wait for supported ACP; no credentials were acquired')
+      # The join resolves the URL policy recorded, not the tailscale
+      # action's default for the owner: an IPv4 address, passed through, or
+      # an http .ts.net name, which only the join can resolve and agentic-job
+      # can bind; any other URL is passed through unresolved. Keep this
+      # step and the binding after the join identical in the register jobs
+      # and the agent job (lint/tests/broker_endpoint.rs).
+      - name: The policy's inference endpoint
+        id: endpoint
+        shell: python3 {0}
+        env:
+          CONFIG: ${{ runner.temp }}/agentic-job/config.toml
+        run: |
+          import ipaddress, os, re, sys, tomllib
+          with open(os.environ['CONFIG'], 'rb') as source:
+              inference = tomllib.load(source).get('inference')
+          url = inference.get('url') if isinstance(inference, dict) else None
+          if not isinstance(url, str) or not url or not url.isprintable() or ' ' in url:
+              sys.exit(f'the policy inference.url {url!r} is missing or not one line of printable text without spaces; refused before the join')
+          # Only an ASCII authority that Python, the tailscale action's Node
+          # and agentic-job's Rust all read as the same host: no userinfo,
+          # `\` or `%`. Anything else is refused, not passed through, so that
+          # no spelling of an http tailnet name reaches runner DNS. The path
+          # is not the host's: agentic-job sends a non-ASCII one as given.
+          match = re.fullmatch(r'(https?)://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]+)?(?:/\S*)?', url)
+          if not match:
+              sys.exit(f'the policy inference.url {url!r} is not an http or https URL with a plain host; refused before the join')
+          scheme, host = match.groups()
+          # As the join's helper reads a host: in any case, final dots aside.
+          host = host.lower().rstrip('.')
+          try:
+              ipaddress.IPv4Address(host)
+              mode = 'literal'
+          except ValueError:
+              # Any other URL, such as an https name whose certificate
+              # names its host, keeps that name: agentic-job reaches it as
+              # before, and the join does not resolve it.
+              mode = 'named' if scheme == 'http' and host.endswith('.ts.net') else 'direct'
+          routes = []
+          if mode == 'named':
+              # Match the pinned --inference-address contract before the
+              # join. It replaces only inference.url, not provider routes.
+              if inference.get('register') != 'github-oidc':
+                  sys.exit('binding an HTTP .ts.net broker requires inference.register = "github-oidc"; refused before the join')
+              # Provider routes that already name the broker by its tailnet
+              # IPv4 address need no rewriting: the binding requires that
+              # address to be the one the join resolves, and rewrites only
+              # inference.url to it. Any other route is refused.
+              unbound = []
+              for key in ('openai-url', 'anthropic-url'):
+                  if key not in inference:
+                      continue
+                  route = inference[key]
+                  route = re.fullmatch(r'http://([0-9.]+)(?::[0-9]+)?(?:/\S*)?', route) if isinstance(route, str) else None
+                  try:
+                      routes.append(str(ipaddress.IPv4Address(route[1] if route else '')))
+                  except ValueError:
+                      unbound.append(f'inference.{key}')
+              if unbound:
+                  sys.exit(f'binding an HTTP .ts.net broker cannot rewrite {", ".join(unbound)}; remove route overrides to use the broker defaults, or name the same broker by its tailnet IPv4 address in the route URLs; refused before the join')
+              if routes:
+                  mode = 'routed'
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print(f'url={url}\nhost={host}\nmode={mode}\nroutes={" ".join(routes)}', file=output)
       # Before minting, so that the agent job's expiry check errs early.
       - name: The key's mint time
         id: minted
@@ -705,19 +859,93 @@ jobs:
       # organization may already set for an OAuth client of another use.
       - name: Join the tailnet and mint the agent job's key
         id: tailnet
-        uses: jmarrero-forge/actions/tailscale@a7920986be9954fecc02147f8293a86c3d50db39 # from main
+        uses: jmarrero-forge/actions/tailscale@b8377aa3f7b779fc2c55ed7c9128732229dc8e54 # from main
         with:
           hostname: agentic-job-${{ github.run_id }}-${{ github.run_attempt }}
           oauth-client-id: ${{ vars.AGENTIC_JOB_TAILSCALE_OAUTH_CLIENT_ID }}
           tags: ${{ vars.AGENTIC_JOB_TAILSCALE_TAGS }}
+          proxy: ${{ steps.endpoint.outputs.url }}
+          resolve-proxy: ${{ steps.endpoint.outputs.mode != 'direct' }}
           mint: 'true'
+      # The join must have resolved the policy's URL: an IPv4 address to
+      # itself, and the configuration is the policy's, unchanged; a name to
+      # its tailnet address, which agentic-job's `config --inference-address`
+      # puts in a job-local copy (as its prepare action does), never a
+      # lookup in the runner's DNS, also when its provider routes already
+      # name that address; any other URL's configuration is the policy's,
+      # unchanged. The policy upload stays as policy wrote it.
+      # The address registered at goes to the agent job, whose join must
+      # resolve the same before its `run` uses the run token.
+      - name: Bind the run to the joined inference endpoint
+        id: bind
+        shell: python3 {0}
+        env:
+          URL: ${{ steps.endpoint.outputs.url }}
+          HOST: ${{ steps.endpoint.outputs.host }}
+          MODE: ${{ steps.endpoint.outputs.mode }}
+          ROUTES: ${{ steps.endpoint.outputs.routes }}
+          PROXY: ${{ steps.tailnet.outputs.proxy }}
+          ADDRESS: ${{ steps.tailnet.outputs.proxy-address }}
+          BINARY: ${{ runner.temp }}/agentic-job/agentic-job
+          CONFIG: ${{ runner.temp }}/agentic-job/config.toml
+          BOUND: ${{ runner.temp }}/agentic-job/register.toml
+          META: ""
+        run: |
+          import ipaddress, json, os, re, subprocess, sys
+          url, host, mode, routes, proxy, address, binary, config, bound, meta = (os.environ[k] for k in ('URL', 'HOST', 'MODE', 'ROUTES', 'PROXY', 'ADDRESS', 'BINARY', 'CONFIG', 'BOUND', 'META'))
+          # The agent job's: where its register job registered the run,
+          # which the run token is for. The register jobs set none.
+          registered = os.environ.get('REGISTERED')
+          if not url or proxy != url:
+              sys.exit(f'the tailnet join was given {proxy!r}, not the policy inference.url {url!r}')
+          if mode == 'literal':
+              if address != host:
+                  sys.exit(f'the tailnet join resolved {address!r} for the address {host}')
+          elif mode == 'direct':
+              address = ''
+          elif mode not in ('named', 'routed'):
+              sys.exit(f'unknown inference endpoint mode {mode!r}')
+          elif not address:
+              sys.exit(f'the tailnet join resolved no address for {host}')
+          # A routed name's provider routes must name the peer the join found.
+          if any(route != address for route in routes.split()):
+              sys.exit(f'the provider routes name {routes}, not {address!r}, where the tailnet join resolved {host}; the run token goes to no other peer')
+          if registered is not None and address != registered:
+              sys.exit(f'the tailnet join resolved {address!r} for {host}, not {registered!r}, where the run was registered; the run token goes to no other peer')
+          if mode not in ('named', 'routed'):
+              bound = config
+          else:
+              os.chmod(binary, 0o755)
+              # The pinned --inference-address refuses provider routes. A
+              # routed name's routes already name the address: set only
+              # inference.url to it, after the range check it would make.
+              if mode == 'named':
+                  rewrite = f'--inference-address={address}'
+              elif ipaddress.IPv4Address(address) not in ipaddress.IPv4Network('100.64.0.0/10'):
+                  sys.exit(f'the tailnet join resolved {address!r} for {host}, not a tailnet IPv4 address (100.64.0.0/10)')
+              else:
+                  rewrite = '--string=inference.url=' + re.sub(r'(?<=^http://)[A-Za-z0-9.-]+', address, url, count=1)
+              composed = subprocess.run([binary, 'config', '--from', config, rewrite], stdout=subprocess.PIPE)
+              if composed.returncode != 0:
+                  sys.exit(f'agentic-job refused the address {address} for {host}')
+              with open(bound, 'wb') as sink:
+                  sink.write(composed.stdout)
+              if meta:
+                  with open(meta) as source:
+                      record = json.load(source) | {'inference_address': address}
+                  with open(meta, 'w') as sink:
+                      json.dump(record, sink)
+          print(f'inference endpoint {url} at {address or "its own name"}')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print(f'config={bound}\naddress={address}', file=output)
       - id: register
         name: Register the run at the inference proxy
         env:
           JOB_DIR: ${{ runner.temp }}/agentic-job
+          CONFIG: ${{ steps.bind.outputs.config }}
         run: |
           chmod +x "$JOB_DIR/agentic-job"
-          "$JOB_DIR/agentic-job" register --config "$JOB_DIR/config.toml" --output "$GITHUB_OUTPUT"
+          "$JOB_DIR/agentic-job" register --config "$CONFIG" --output "$GITHUB_OUTPUT"
 
   # The agent, as the runner's user without root, on the caller's runner
   # (cgwalters-agent.yml): a call, so that the run token and the tailnet
@@ -741,8 +969,13 @@ jobs:
       runner: ${{ needs.target.outputs.runner }}
       tailnet-key-attempt: ${{ needs.register.outputs.tailnet-key-attempt }}
       tailnet-key-minted-at: ${{ needs.register.outputs.tailnet-key-minted-at }}
+      inference-address: ${{ needs.register.outputs.inference-address }}
       # Head code can exfiltrate even a read-only token: a review gets none.
       github-reads: ${{ inputs.kind != 'review' }}
+      # Whether the caller configuration may listen, as the target job
+      # admits the `session` input: an artifact-only run's output can feed
+      # a privileged executor.
+      listen: ${{ inputs.kind != 'review' && !inputs.research-artifact-only }}
 
   check:
     needs: [policy, agent]
@@ -762,16 +995,20 @@ jobs:
       actions: read
       id-token: write
     # No secret crosses this boundary.
-    uses: cgwalters-forge/agentic-job/.github/workflows/check.yml@740ff7ff4dcef59dcb0619eb14d0e357c3193f62 # v0.6.15
+    uses: cgwalters-forge/agentic-job/.github/workflows/check.yml@597ef5d517f7141584dad949e29ca3b35b82b212 # v0.6.24
     with:
       policy: ${{ toJSON(needs.policy.outputs) }}
       safe-outputs-artifact-id: ${{ needs.agent.outputs.safe-outputs-artifact-id }}
       safe-outputs-artifact-digest: ${{ needs.agent.outputs.safe-outputs-artifact-digest }}
+      agent-exit: ${{ needs.agent.outputs.exit }}
 
   submit:
+    # Never for a draft classifier: its verdict would publish a native
+    # approving review, which a merge rule could count. Its result stays in
+    # check's artifact until a non-approving writer exists.
     needs: [target, policy, agent, check]
     if: >-
-      ${{ !cancelled() && inputs.kind == 'review' && vars.AGENT_REAL_REVIEWS == 'true' &&
+      ${{ !cancelled() && inputs.kind == 'review' && !inputs.review-draft-classifier && vars.AGENT_REAL_REVIEWS == 'true' &&
           needs.policy.outputs.review-head != '' && needs.policy.outputs.binary-artifact-id != '' &&
           needs.agent.result == 'success' && needs.agent.outputs.exit == '0' &&
           needs.check.result == 'success' && needs.check.outputs.artifact-id != '' &&
@@ -798,7 +1035,7 @@ jobs:
         env:
           PULL: ${{ inputs.item }}
           HEAD_SHA: ${{ needs.policy.outputs.review-head }}
-          BASE: ${{ needs.target.outputs.review-base }}
+          BASE: ${{ needs.target.outputs.base }}
         with:
           script: |
             const { data: pull } = await github.rest.pulls.get({ ...context.repo, pull_number: Number(process.env.PULL) });
@@ -865,12 +1102,54 @@ jobs:
             core.setOutput('run-attempt', process.env.GITHUB_RUN_ATTEMPT);
             core.setOutput('agent-job', agent.job);
 
+  advisory:
+    needs: [target, check]
+    if: >-
+      ${{ needs.check.outputs.artifact-id != '' && ((inputs.kind == 'triage' && needs.target.outputs.item-kind == 'pull-request') ||
+          (inputs.kind == 'fix' && inputs.fix-comment)) }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      artifact-id: ${{ steps.advisory.outputs.artifact-id }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.check.outputs.artifact-id }}
+          path: ${{ runner.temp }}/advisory
+          digest-mismatch: error
+      # Require prose before a fix comment can use the publisher's token:
+      # a comment must not begin with a maintainer slash command. Check's
+      # upload is immutable; apply (including a retry) takes this very
+      # upload and verifies its provenance and digest independently.
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        id: advisory
+        env:
+          PROFILE: ${{ inputs.kind }}
+          BANNER: ${{ inputs.kind == 'fix' && needs.target.outputs.fix-comment-banner || needs.target.outputs.advisory-banner }}
+          ARTIFACT_ID: ${{ needs.check.outputs.artifact-id }}
+        with:
+          script: |
+            const { readFileSync } = require('node:fs');
+            const { items } = JSON.parse(readFileSync(`${process.env.RUNNER_TEMP}/advisory/agent_output.json`, 'utf8'));
+            const banner = process.env.BANNER;
+            const fix = process.env.PROFILE === 'fix';
+            if (!banner || !items.every(item => item.type !== 'add_comment' || (
+              fix ? item.body.startsWith(`${banner}\n\n`) :
+                item.body.startsWith(`${banner}\n`) && !item.body.includes('```agent-board-pr-triage')
+            ))) {
+              throw new Error(fix ? 'Fix comments must start with the fix report banner and a blank line' :
+                'PR recovery comments must start with the admitted head advisory banner and must not contain a machine disposition fence');
+            }
+            core.setOutput('artifact-id', process.env.ARTIFACT_ID);
+
   apply:
-    needs: [policy, agent, check]
+    needs: [target, policy, agent, check, advisory]
     # Reviews publish only through checked submit, never through the PAT or
-    # as an unbound comment when stale, cancelled, noop or opted out.
+    # as an unbound comment. The reusable apply concludes even on check refusal.
     if: ${{ always() && inputs.kind != 'review' && !inputs.research-artifact-only && needs.policy.result == 'success' }}
-    uses: cgwalters-forge/agentic-job/.github/workflows/apply.yml@740ff7ff4dcef59dcb0619eb14d0e357c3193f62 # v0.6.15
+    uses: cgwalters-forge/agentic-job/.github/workflows/apply.yml@597ef5d517f7141584dad949e29ca3b35b82b212 # v0.6.24
     # The caller's token for applying, under the generic name both workflows
     # declare: only the apply job reads it, in the environment
     # `apply-environment` names. Named, never inherited. No repository
@@ -891,4 +1170,11 @@ jobs:
     with:
       policy: ${{ toJSON(needs.policy.outputs) }}
       agent: ${{ toJSON(needs.agent) }}
-      check: ${{ toJSON(needs.check) }}
+      # Pass a refusal, not an unchecked upload, when comment validation
+      # fails. The pinned apply workflow still finalizes the status comment.
+      check: >-
+        ${{ (!((inputs.kind == 'triage' && needs.target.outputs.item-kind != 'issue') || (inputs.kind == 'fix' && inputs.fix-comment)) ||
+            needs.check.result != 'success' ||
+            (needs.advisory.result == 'success' && needs.advisory.outputs.artifact-id != '' &&
+             needs.advisory.outputs.artifact-id == needs.check.outputs.artifact-id)) && toJSON(needs.check) ||
+            '{"result":"failure","outputs":{"refusal":"PR comments did not pass publication validation."}}' }}

@@ -6,15 +6,28 @@ lint:
 test-lint:
     {{ just_executable() }} --justfile lint/Justfile test
 
-# Focused offline probe tests (also included in test-lint); Node is still required.
+# Focused offline probe tests (also included in test-lint).
 test-secure-host:
-    CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-{{ cache_directory() }}/forge-lint}" cargo test --locked --manifest-path lint/Cargo.toml --test egress_probe --test read_probe
+    CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-{{ cache_directory() }}/forge-lint}" cargo test --locked --manifest-path lint/Cargo.toml --features secure-host --test egress_probe --test read_probe
 
 # Rust replacements, before the first pinned release is wired into actions.
 test-action-scripts:
     cargo test --locked --manifest-path action-scripts/Cargo.toml
     cargo clippy --locked --manifest-path action-scripts/Cargo.toml --all-targets -- -D warnings
     cargo fmt --manifest-path action-scripts/Cargo.toml --check
+
+musl := arch() + "-unknown-linux-musl"
+target_dir := env("CARGO_TARGET_DIR", "action-scripts/target")
+
+# The static Linux helper for this machine's architecture, as the release
+# asset with its checksum, under dist/ in the target directory
+# (action-scripts/README.md). The release workflow and CI run it; it needs
+# the musl target and musl-tools. A few minutes.
+package-action-scripts:
+    cargo build --locked --release --manifest-path action-scripts/Cargo.toml --target {{ musl }}
+    install -D -m 0755 "{{ target_dir }}/{{ musl }}/release/action-scripts" "{{ target_dir }}/dist/action-scripts-{{ musl }}"
+    cd "{{ target_dir }}/dist" && sha256sum "action-scripts-{{ musl }}" > "action-scripts-{{ musl }}.sha256"
+    file "{{ target_dir }}/dist/action-scripts-{{ musl }}" | tee /dev/stderr | grep -q static
 
 renovate := "renovate@44.198.3"
 
@@ -25,11 +38,18 @@ test-renovate:
     npx --yes --package {{ renovate }} -- renovate-config-validator --strict --no-global renovate/runners.json .github/renovate.json
     CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-{{ cache_directory() }}/forge-lint}" npx --yes --package {{ renovate }} -- cargo test --locked --manifest-path lint/Cargo.toml --test renovate_dry_run -- --ignored --nocapture
 
+# Build on the fresh VM, before the action changes network and tool access.
+secure-host-build-probe:
+    cargo build --locked --manifest-path lint/Cargo.toml --features secure-host --bin secure-host-probe --target-dir "$RUNNER_TEMP/probe-build"
+
+secure-host-read:
+    "$RUNNER_TEMP/probe-build/debug/secure-host-probe" read
+
 # The proxy, not an origin error or timeout, must refuse the write; and
 # with ALLOWED, a path of example.com an `egress-policy` rule allows, let
 # that POST through.
 secure-host-egress allowed="":
-    node secure-host/egress-probe.mjs {{ quote(allowed) }}
+    "$RUNNER_TEMP/probe-build/debug/secure-host-probe" egress {{ quote(allowed) }}
 
 # A readable invalid policy must fail setup, not only sandbox check.
 secure-host-invalid-policy:

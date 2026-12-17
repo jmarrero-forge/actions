@@ -1,5 +1,8 @@
 //! What the crate's two binaries share.
 
+#[cfg(feature = "secure-host")]
+pub mod probe;
+
 /// Whether a file name has a workflow's extension, `.yml` or `.yaml` in any
 /// case. runner-labels and workflows-check both ask this, so one cannot
 /// skip a file (`a.YML`) that the other takes for a workflow.

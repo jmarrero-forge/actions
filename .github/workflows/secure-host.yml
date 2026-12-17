@@ -22,7 +22,7 @@ jobs:
   # --host --prepared, sandbox prepare and the pinned host action, then
   # the setup script and run's own
   # proof that the host is secured, all as the runner's user; then the
-  # pinned scripted agent (agentic-job's `fake`, comment profile) through
+  # pinned scripted agent (agentic-job's `fake`, with a local setup fixture) through
   # run with no GitHub token, and its handback through the pinned check.
   # Deterministic: no model, inference, tailnet credentials or secrets,
   # and no apply, so nothing is published. The wrappers keep refusing
@@ -31,7 +31,7 @@ jobs:
     permissions:
       actions: read
       contents: read
-    uses: cgwalters-forge/agentic-job/.github/workflows/policy.yml@740ff7ff4dcef59dcb0619eb14d0e357c3193f62 # v0.6.15
+    uses: cgwalters-forge/agentic-job/.github/workflows/policy.yml@597ef5d517f7141584dad949e29ca3b35b82b212 # v0.6.24
     with:
       id: wrapper-smoke
       runner: '"ubuntu-26.04"'
@@ -44,7 +44,9 @@ jobs:
       comment-target: '103'
       notify: none
       agent: fake
-      fake-profile: comment
+      # A built-in fake-profile is incompatible with setup. The setup
+      # script installs both the test tools and the scripted session.
+      setup: workflow/wrapper-smoke-setup.sh
       max-requests: '0'
       budget: '1'
       task: Prove the agent job's host is secured for the runner's user and hand back a checked comment.
@@ -69,7 +71,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: cgwalters-forge/agentic-job
-          ref: 740ff7ff4dcef59dcb0619eb14d0e357c3193f62 # v0.6.15
+          ref: 597ef5d517f7141584dad949e29ca3b35b82b212 # v0.6.24
           path: .agentic-job-source
           persist-credentials: false
       - uses: ./.agentic-job-source/prepare
@@ -87,11 +89,11 @@ jobs:
         id: host-config
         run: |
           install -D -m 0755 .agentic-job/agentic-job "$RUNNER_TEMP/agentic-job-bin/agentic-job"
-          agentic-job config --host --prepared --from .agentic-job/config.toml --string "host.env.PATH=$RUNNER_TEMP/agentic-job-bin:/usr/local/bin:/usr/bin:/bin" > "$RUNNER_TEMP/agentic-job-host.toml"
+          agentic-job config --host --prepared --from .agentic-job/config.toml --string "host.env.PATH=$RUNNER_TEMP/agentic-job-bin:/usr/local/bin:/usr/bin:/bin:$RUNNER_TEMP/agent-home/.local/bin" > "$RUNNER_TEMP/agentic-job-host.toml"
           python3 -c 'import sys, tomllib; c = tomllib.load(open(sys.argv[1], "rb")); print("egress=" + ("write-policy" if c.get("egress", {}).get("write-policy", False) else "off"))' "$RUNNER_TEMP/agentic-job-host.toml" >> "$GITHUB_OUTPUT"
       - name: Prepare the agents and trusted helper
         run: sudo /usr/local/bin/agentic-job sandbox prepare --config "$RUNNER_TEMP/agentic-job-host.toml"
-      - uses: cgwalters-forge/actions/secure-host@f5fb535d93f9451a5de1cbc13e61921bb67782ee # from main
+      - uses: cgwalters-forge/actions/secure-host@77ee63008b13a7adbb92263fbb6ab81b19f597ea # from main
         with:
           config: ${{ runner.temp }}/agentic-job-host.toml
           egress: ${{ steps.host-config.outputs.egress }}
@@ -102,7 +104,8 @@ jobs:
       # What run/action.yml checks before it starts the agent; then that
       # the runner's user has lost sudo, and that the agentic-job its
       # commands find on the agent's PATH, the installed configuration's,
-      # is the policy binary run starts, not the image's older copy.
+      # is the policy binary run starts, not the image's older copy or
+      # the name collision installed by the setup fixture.
       - name: The runner's user runs the policy binary on a secured host
         run: |
           python3 -c 'import sys, tomllib; c = tomllib.load(open("/etc/agentic-job/config.toml", "rb")); sys.exit(0 if c.get("host", c.get("sandbox", {})).get("lock-runner", True) is True else "run requires a locked host")'
@@ -113,6 +116,8 @@ jobs:
           found=$(env -i PATH="$path" sh -c 'command -v agentic-job')
           echo "policy binary: $(.agentic-job/agentic-job --version); on the agent's PATH: $found, $("$found" --version)"
           cmp "$found" .agentic-job/agentic-job || { echo "::error::the agent's PATH finds $found, not the policy binary"; exit 1; }
+          test "$(env -i PATH="$path" wrapper-setup-probe)" = setup-tool
+          if command -v wrapper-setup-probe; then echo '::error::setup tools leaked onto the job PATH'; exit 1; fi
       # The agent job's run step, with the empty GitHub token a review
       # gets and no run token: the scripted agent reaches no proxy.
       - id: run
@@ -133,11 +138,12 @@ jobs:
       contents: read
       actions: read
       id-token: write
-    uses: cgwalters-forge/agentic-job/.github/workflows/check.yml@740ff7ff4dcef59dcb0619eb14d0e357c3193f62 # v0.6.15
+    uses: cgwalters-forge/agentic-job/.github/workflows/check.yml@597ef5d517f7141584dad949e29ca3b35b82b212 # v0.6.24
     with:
       policy: ${{ toJSON(needs.wrapper-policy.outputs) }}
       safe-outputs-artifact-id: ${{ needs.wrapper-runner.outputs.safe-outputs-artifact-id }}
       safe-outputs-artifact-digest: ${{ needs.wrapper-runner.outputs.safe-outputs-artifact-digest }}
+      agent-exit: ${{ needs.wrapper-runner.outputs.exit }}
 
   # The scripted dispatch passes only if the agent ended well and check
   # accepted its one comment, with no patch.
@@ -174,9 +180,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2.90.0
+      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
         with:
           tool: just@1.58.0
+      - run: just secure-host-build-probe
       - run: just secure-host-root before
       - run: just secure-host-metadata before
       # A detached process of the runner's user holding a canary, bounded
@@ -184,7 +191,7 @@ jobs:
       - name: Another process's environment is readable before the action
         env:
           SECURE_HOST_READ_PROBE: not-a-secret
-        run: node secure-host/read-probe.mjs
+        run: just secure-host-read
       - uses: ./secure-host
         with:
           egress: write-policy
@@ -255,7 +262,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2.90.0
+      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
         with:
           tool: just@1.58.0
       - run: just secure-host-options before
@@ -277,9 +284,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2.90.0
+      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
         with:
           tool: just@1.58.0
+      - run: just secure-host-build-probe
       - uses: ./secure-host
         with:
           egress: write-policy
@@ -303,7 +311,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2.90.0
+      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
         with:
           tool: just@1.58.0
       - uses: ./secure-host
@@ -329,7 +337,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2.90.0
+      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
         with:
           tool: just@1.58.0
       - run: just secure-host-world-write before
@@ -387,7 +395,7 @@ jobs:
       # Its post step runs after the job's last step and fails the job if
       # a route is open.
       - name: The JavaScript action main and post steps are confined
-        uses: cgwalters-forge/agentic-job/.github/actions/confine-probe@740ff7ff4dcef59dcb0619eb14d0e357c3193f62 # v0.6.15
+        uses: cgwalters-forge/agentic-job/.github/actions/confine-probe@597ef5d517f7141584dad949e29ca3b35b82b212 # v0.6.24
 
   # The runner's Worker, exempt from the runner-read rule, still ends the
   # process confined left running, and logs so; read as data.

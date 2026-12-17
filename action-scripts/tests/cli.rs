@@ -12,13 +12,54 @@ fn setup_appends_only_validated_outputs() {
         r#"{"known":{"oauth-client-id":"client","tags":"tag:test","proxy":"http://192.0.2.1"}}"#,
     )
     .unwrap();
-    for (owner, client, tags, proxy, success) in [
-        ("known", "", "", "", true),
-        ("unknown", "", "", "", false),
-        ("unknown", "custom", "tag:custom", "", true),
-        ("unknown", "custom", "", "", false),
-        ("known", "", "", "value\ninjected=true", false),
-        ("known", "", "", "value\rinjected=true", false),
+    for (owner, client, tags, proxy, audience, error) in [
+        ("known", "", "", "", "", ""),
+        (
+            "known",
+            "custom",
+            "tag:custom",
+            "http://example.test",
+            "custom-audience",
+            "",
+        ),
+        (
+            "known",
+            "custom",
+            "tag:custom",
+            "http://example.test",
+            "",
+            "",
+        ),
+        ("unknown", "", "", "", "", "No tailnet settings"),
+        ("unknown", "custom", "tag:custom", "", "", ""),
+        (
+            "unknown",
+            "custom",
+            "tag:custom",
+            "http://example.test",
+            "",
+            "",
+        ),
+        ("unknown", "custom", "", "", "", "No tailnet settings"),
+        (
+            "unknown",
+            "",
+            "",
+            "http://example.test",
+            "a",
+            "No tailnet settings",
+        ),
+        (
+            "unknown",
+            "custom",
+            "tag:a\ninjected=value",
+            "",
+            "",
+            "single-line",
+        ),
+        ("known", "", "", "value\ninjected=true", "", "single-line"),
+        ("known", "", "", "value\rinjected=true", "", "single-line"),
+        ("known", "", "", "value\r\ninjected=true", "", "single-line"),
     ] {
         fs::write(&output, "existing=value\n").unwrap();
         let result = Command::new(BINARY)
@@ -28,27 +69,62 @@ fn setup_appends_only_validated_outputs() {
             .env("OAUTH_CLIENT_ID", client)
             .env("TAGS", tags)
             .env("PROXY", proxy)
-            .env("AUDIENCE", "")
+            .env("AUDIENCE", audience)
             .env("GITHUB_OUTPUT", &output)
             .output()
             .unwrap();
-        assert_eq!(result.status.success(), success, "{result:?}");
+        assert_eq!(result.status.success(), error.is_empty(), "{result:?}");
         let output = fs::read_to_string(&output).unwrap();
-        if success {
-            let (client, tags, proxy) = if owner == "known" {
+        if error.is_empty() {
+            let (client, tags, proxy) = if owner == "known" && client.is_empty() {
                 ("client", "tag:test", "http://192.0.2.1")
             } else {
                 (client, tags, proxy)
             };
+            let derived = format!("api.tailscale.com/{client}");
+            let audience = if audience.is_empty() {
+                &derived
+            } else {
+                audience
+            };
             assert_eq!(
                 output,
                 format!(
-                    "existing=value\noauth-client-id={client}\ntags={tags}\nproxy={proxy}\naudience=api.tailscale.com/{client}\n"
+                    "existing=value\noauth-client-id={client}\ntags={tags}\nproxy={proxy}\naudience={audience}\n"
                 )
             );
         } else {
+            assert!(String::from_utf8_lossy(&result.stderr).contains(error));
             assert_eq!(output, "existing=value\n");
         }
+    }
+}
+
+#[test]
+fn mint_refuses_before_any_request_or_output() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("output");
+    for (debug, tags, message) in [("1", "tag:test", "debug logging"), ("", " , ", "tags")] {
+        fs::write(&output, "existing=value\n").unwrap();
+        // An unroutable identity endpoint: a request would fail differently.
+        let result = Command::new(BINARY)
+            .arg("tailscale-mint")
+            .env("RUNNER_DEBUG", debug)
+            .env("TAGS", tags)
+            .env("ACTIONS_ID_TOKEN_REQUEST_URL", "http://192.0.2.1/token")
+            .env("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "request-value")
+            .env("AUDIENCE", "aud")
+            .env("OAUTH_CLIENT_ID", "client")
+            .env("GITHUB_OUTPUT", &output)
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "{result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains(message),
+            "{result:?}"
+        );
+        assert!(result.stdout.is_empty(), "{result:?}");
+        assert_eq!(fs::read_to_string(&output).unwrap(), "existing=value\n");
     }
 }
 
